@@ -27,9 +27,16 @@ from typing import Any
 from .byd_cloud_client import AbstractCloudClient, CloudSnapshot
 from .config import AppConfig
 from .db import _KEEP, Database
-from .email_report import build_charge_report_email, send_charge_email
+from .email_report import (
+    build_charge_report_email,
+    build_refuel_email,
+    send_charge_email,
+)
 
 _LOGGER = logging.getLogger(__name__)
+
+# 油量单轮跳升超过该百分点即判定为加油（传感器噪声 ±1~2pp，真实加油通常 +30pp 以上）
+REFUEL_JUMP_PCT = 15.0
 
 
 class Poller:
@@ -75,6 +82,7 @@ class Poller:
                 lon=snap.lon,
                 raw_json=snap.raw_json,
             )
+            await self._track_fuel(vin, snap)
             closed = await self._advance_state_machine(vin, snap)
             summary[vin] = {
                 "status": "ok",
@@ -196,8 +204,48 @@ class Poller:
                     vin, st.get("start_time_official") or st.get("start_time"), snap.timestamp,
                 )
                 name = self._config.vehicles[vin].name if vin in self._config.vehicles else vin
-                subject, body = build_charge_report_email(name, row, snaps)
+                subject, body = build_charge_report_email(
+                    name, row, snaps,
+                    fuel_pct=snap.fuel_pct, fuel_range_km=snap.fuel_range_km,
+                )
                 await send_charge_email(es, subject, body)
         db.set_charge_state(vin, False, last_soc=snap.soc_pct)
         return log_id
+
+    # ------------------------------------------------------------------
+    async def _track_fuel(self, vin: str, snap: CloudSnapshot) -> None:
+        """Persist the latest fuel level; on a large upward jump send a refuel email.
+
+        BEVs report no tank level (fuel_pct is None) and are skipped. The baseline
+        survives restarts via charge_state.last_fuel_pct.
+        """
+        if snap.fuel_pct is None:
+            return
+        prev = self._db.update_fuel_tracking(vin, snap.fuel_pct, snap.odometer_km)
+        if prev is None or (snap.fuel_pct - prev) < REFUEL_JUMP_PCT:
+            return
+        vc = self._config.vehicles.get(vin)
+        name = vc.name if vc else vin
+        _LOGGER.info(
+            "vin=%s refuel detected: fuel %.0f%% -> %.0f%% (odo=%s km, soc=%s)",
+            vin[-6:], prev, snap.fuel_pct,
+            f"{snap.odometer_km:.0f}" if snap.odometer_km is not None else "?",
+            f"{snap.soc_pct:.0f}%" if snap.soc_pct is not None else "?",
+        )
+        es = self._config.email
+        if not es.enabled:
+            return
+        subject, body = build_refuel_email(
+            vehicle_name=name,
+            prev_pct=prev,
+            new_pct=snap.fuel_pct,
+            odo_km=snap.odometer_km,
+            soc_pct=snap.soc_pct,
+            ev_range_km=snap.ev_range_km,
+            lat=snap.lat,
+            lon=snap.lon,
+            iso_ts=snap.timestamp,
+            tank_l=getattr(vc, "fuel_tank_l", None) if vc else None,
+        )
+        await send_charge_email(es, subject, body)
 

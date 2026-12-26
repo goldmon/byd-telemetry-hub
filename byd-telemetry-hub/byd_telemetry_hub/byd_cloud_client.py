@@ -86,6 +86,7 @@ class CloudSnapshot:
     soc_pct: float | None = None
     ev_range_km: float | None = None
     fuel_range_km: float | None = None
+    fuel_pct: float | None = None  # PHEV tank level % (BEV reports -1 -> None)
     is_charging: bool | None = None  # True / False / None(unknown, e.g. asleep car)
     lat: float | None = None
     lon: float | None = None
@@ -354,6 +355,15 @@ class PybydCloudClient(AbstractCloudClient):
             if ev_range is None:
                 ev_range = getattr(rt, "ev_endurance", None)
             fuel_range = getattr(rt, "oil_endurance", None)
+            oil = getattr(rt, "oil_percent", None)  # -1 on BEVs / unknown
+            fuel_pct: float | None = None
+            if oil is not None:
+                try:
+                    o = float(oil)
+                    if 0 <= o <= 100:
+                        fuel_pct = o
+                except (TypeError, ValueError):  # pragma: no cover - defensive
+                    pass
 
             return CloudSnapshot(
                 vin=vin,
@@ -362,6 +372,7 @@ class PybydCloudClient(AbstractCloudClient):
                 soc_pct=float(soc) if soc is not None else None,
                 ev_range_km=float(ev_range) if ev_range is not None else None,
                 fuel_range_km=float(fuel_range) if fuel_range is not None else None,
+                fuel_pct=fuel_pct,
                 is_charging=is_charging,
                 lat=lat,
                 lon=lon,

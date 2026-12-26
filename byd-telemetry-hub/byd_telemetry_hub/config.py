@@ -22,6 +22,7 @@ class VehicleConfig:
     name: str
     battery_kwh: float | None  # None => cloud-only estimation disabled
     charge_efficiency: float = 0.90
+    fuel_tank_l: float | None = None  # PHEV tank capacity in liters (refuel email estimate)
 
 
 @dataclass(frozen=True)
@@ -182,7 +183,18 @@ def load_config(path: str | Path) -> AppConfig:
             raise ConfigError(
                 f"vehicles.{vin}.charge_efficiency must be in (0, 1], got {eff_raw!r}"
             )
-        vehicles[vin] = VehicleConfig(name=name, battery_kwh=battery, charge_efficiency=efficiency)
+        tank_raw = v.get("fuel_tank_l")
+        tank: float | None = None
+        if tank_raw is not None and tank_raw != "":
+            try:
+                tank = float(tank_raw)
+            except (TypeError, ValueError):
+                raise ConfigError(f"vehicles.{vin}.fuel_tank_l must be a number") from None
+            if tank <= 0:
+                raise ConfigError(f"vehicles.{vin}.fuel_tank_l must be > 0")
+        vehicles[vin] = VehicleConfig(
+            name=name, battery_kwh=battery, charge_efficiency=efficiency, fuel_tank_l=tank,
+        )
 
     # --- poll / api / server / email / storage ---
     poll_raw = raw.get("poll", {}) or {}

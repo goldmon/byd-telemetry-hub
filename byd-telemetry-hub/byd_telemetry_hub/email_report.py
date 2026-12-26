@@ -45,7 +45,11 @@ def _duration_h(start_iso: str | None, end_iso: str | None) -> str:
 
 
 def build_charge_report_email(
-    vehicle_name: str, rec: dict[str, Any], snapshots: list[dict[str, Any]]
+    vehicle_name: str,
+    rec: dict[str, Any],
+    snapshots: list[dict[str, Any]],
+    fuel_pct: float | None = None,
+    fuel_range_km: float | None = None,
 ) -> tuple[str, str]:
     """Return (subject, plain-text body) for a closed charge session."""
     start = _bj(rec.get("start_time"))
@@ -70,6 +74,9 @@ def build_charge_report_email(
 
     odo = rec.get("odometer_km")
     lines.append(f"充电时里程：{odo:.0f} km" if odo is not None else "充电时里程：—")
+    if fuel_pct is not None:  # PHEV only (BEVs report no tank level)
+        fr = f"（燃油续航约 {fuel_range_km:.0f} km）" if fuel_range_km else ""
+        lines.append(f"当前油量：{fuel_pct:.0f}%{fr}")
     lat, lon = rec.get("start_lat"), rec.get("start_lon")
     if lat and lon:
         map_url = f"http://uri.amap.com/marker?position={lon},{lat}&name=充电地点"
@@ -96,6 +103,44 @@ def build_charge_report_email(
                 else f"  {_bj(s.get('timestamp'))}  SOC —  {chg}"
             )
 
+    return subject, "\n".join(lines)
+
+
+def build_refuel_email(
+    vehicle_name: str,
+    prev_pct: float,
+    new_pct: float,
+    odo_km: float | None,
+    soc_pct: float | None,
+    ev_range_km: float | None,
+    lat: float | None,
+    lon: float | None,
+    iso_ts: str,
+    tank_l: float | None = None,
+) -> tuple[str, str]:
+    """(subject, body) for a detected refuel event (fuel level jumped up)."""
+    delta_pct = new_pct - prev_pct
+    soc_txt = f"{soc_pct:.0f}%" if soc_pct is not None else "—"
+    subject = (
+        f"[BYD加油提醒] {vehicle_name} 油量 {prev_pct:.0f}%→{new_pct:.0f}% · SOC {soc_txt}"
+    )
+
+    lines: list[str] = [
+        f"车辆：{vehicle_name}",
+        f"检测时间：{_bj(iso_ts) or '—'}（北京时间）",
+        f"油量变化：{prev_pct:.0f}% → {new_pct:.0f}%（+{delta_pct:.0f} 个百分点）",
+    ]
+    if tank_l:
+        lines.append(f"估算加注量：约 {delta_pct / 100.0 * tank_l:.1f} L（按油箱容量 {tank_l:g} L 折算，仅供参考）")
+    odo_txt = f"{odo_km:.0f} km" if odo_km is not None else "—"
+    lines.append(f"加油时里程：{odo_txt}")
+
+    ev_txt = f"（纯电续航约 {ev_range_km:.0f} km）" if ev_range_km else ""
+    lines.append(f"当前电量：{soc_txt}{ev_txt}")
+
+    if lat and lon:
+        map_url = f"http://uri.amap.com/marker?position={lon},{lat}&name=加油地点"
+        lines.append(f"加油地点：{lat:.5f}, {lon:.5f}（高德地图：{map_url}）")
     return subject, "\n".join(lines)
 
 

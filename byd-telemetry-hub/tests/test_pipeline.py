@@ -10,6 +10,7 @@ Covers the two-vehicle isolation contract:
 7. X-API-Token auth (missing / wrong -> 401; unknown vin -> 400)
 8. byd_cloud_client has no Home Assistant dependency
 9. close after drive-away falls back to last confirmed while-charging SOC
+10. refuel detection (fuel-level jump) sends an email including current SOC
 
 Run:  python -m pytest tests/test_pipeline.py -q
    or: python test_pipeline.py
@@ -26,6 +27,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+import dataclasses  # noqa: E402
 import xml.etree.ElementTree as ET  # noqa: E402
 import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
@@ -42,6 +44,7 @@ from byd_telemetry_hub.config import (  # noqa: E402
     BydCloudConfig,
     PollSettings,
     ServerSettings,
+    EmailSettings,
     StorageSettings,
     VehicleConfig,
 )
@@ -55,9 +58,11 @@ TOKEN = "test-token-123"
 
 # ----------------------------------------------------------------------
 
-def S(is_charging: bool | None, soc: float | None, odo: float | None = None, ts: str = "2026-01-01T00:00:00Z") -> dict:
+def S(is_charging: bool | None, soc: float | None, odo: float | None = None,
+      ts: str = "2026-01-01T00:00:00Z", fuel: float | None = None) -> dict:
     """Snapshot shorthand."""
-    return {"is_charging": is_charging, "soc_pct": soc, "odometer_km": odo, "timestamp": ts}
+    return {"is_charging": is_charging, "soc_pct": soc, "odometer_km": odo,
+            "timestamp": ts, "fuel_pct": fuel}
 
 
 class FakeCloudClient(AbstractCloudClient):
@@ -88,6 +93,7 @@ class FakeCloudClient(AbstractCloudClient):
             soc_pct=d.get("soc_pct"),
             ev_range_km=d.get("ev_range_km"),
             fuel_range_km=d.get("fuel_range_km"),
+            fuel_pct=d.get("fuel_pct"),
             is_charging=d.get("is_charging"),
         )
 
@@ -399,3 +405,38 @@ def test_10_close_after_driveaway_falls_back_to_last_charging_soc(tmp_path):
     assert row["start_soc"] == 30.0
     assert row["end_soc"] == 50.0               # NOT the post-drive 47%
     assert row["odometer_km"] == 2000.0         # start-of-session odometer
+
+
+def test_11_refuel_detection_sends_email_with_soc(tmp_path, monkeypatch):
+    sent: list[tuple[str, str]] = []
+
+    async def fake_send(settings, subject, body):  # mirrors send_charge_email signature
+        sent.append((subject, body))
+        return True
+
+    monkeypatch.setattr("byd_telemetry_hub.poller.send_charge_email", fake_send)
+
+    env = make_env(tmp_path, scripts={
+        VIN_A: [S(False, 50.0, odo=9500.0, fuel=40.0),   # baseline observation
+                S(False, 62.0, odo=9517.0, fuel=85.0)],  # +45pp jump => refuel event
+        VIN_B: [],
+    })
+    env["poller"]._config = dataclasses.replace(
+        env["config"],
+        email=EmailSettings(enabled=True, smtp_server="smtp.test", sender_email="a@b.c",
+                            sender_password="pw", receiver_emails=("r@",)),
+    )
+    run_polls(env["poller"], 2)
+
+    assert len(sent) == 1
+    subject, body = sent[0]
+    assert "加油" in subject and "40%→85%" in subject and "SOC 62%" in subject
+    assert "当前电量：62%" in body
+    st = env["db"].get_charge_state(VIN_A)
+    assert st is not None and st["last_fuel_pct"] == 85.0
+
+    # A small downward drift (normal consumption) must NOT fire another event.
+    sent.clear()
+    env["client"].scripts[VIN_A] = [S(False, 61.0, odo=9520.0, fuel=84.0)]
+    run_polls(env["poller"], 1)
+    assert len(sent) == 0

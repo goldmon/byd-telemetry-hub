@@ -80,6 +80,8 @@ CREATE TABLE IF NOT EXISTS charge_state (
   start_lon REAL,               -- 开始充电时经度
   start_time_official TEXT,     -- 云端报告的精确开始时间（chargeTime，UTC ISO）
   power_kw REAL,                -- 会话开始时充电功率（用于反推起始 SOC）
+  last_fuel_pct REAL,           -- 最近一次观测到的油量 %（PHEV；加油检测用）
+  last_fuel_odo REAL,           -- 该次观测时的里程
   updated_at TEXT
 );
 """
@@ -125,7 +127,8 @@ class Database:
             return {r[1] for r in self._conn.execute(f"PRAGMA table_info({table})")}
 
         for col in ("start_odometer", "start_lat", "start_lon",
-                    "start_time_official", "power_kw"):
+                    "start_time_official", "power_kw",
+                    "last_fuel_pct", "last_fuel_odo"):
             if col not in cols("charge_state"):
                 self._conn.execute(f"ALTER TABLE charge_state ADD COLUMN {col} REAL")
         # 里程合并为单列后，清理早期版本加过的 start_odometer_km
@@ -367,6 +370,39 @@ class Database:
     # ------------------------------------------------------------------
     # charge_state (internal state machine persistence)
     # ------------------------------------------------------------------
+    def update_fuel_tracking(
+        self, vin: str, pct: float, odo_km: float | None
+    ) -> float | None:
+        """Record the latest fuel level for *vin*; return the previous value.
+
+        Returns ``None`` on first sight (no baseline yet). Atomic under the RLock;
+        used by the poller to detect refuel events (a large upward jump).
+        """
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT last_fuel_pct FROM charge_state WHERE vin=?", (vin,)
+            ).fetchone()
+            prev: float | None = (
+                float(row["last_fuel_pct"]) if row and row["last_fuel_pct"] is not None else None
+            )
+            now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            if row:
+                self._conn.execute(
+                    "UPDATE charge_state SET last_fuel_pct=?, last_fuel_odo=? WHERE vin=?",
+                    (pct, odo_km, vin),
+                )
+            else:
+                self._conn.execute(
+                    "INSERT INTO charge_state (vin, is_charging, updated_at) VALUES (?, NULL, ?)",
+                    (vin, now),
+                )
+                self._conn.execute(
+                    "UPDATE charge_state SET last_fuel_pct=?, last_fuel_odo=? WHERE vin=?",
+                    (pct, odo_km, vin),
+                )
+            self._conn.commit()
+        return prev
+
     def get_charge_state(self, vin: str) -> dict[str, Any] | None:
         with self._lock:
             row = self._conn.execute(
