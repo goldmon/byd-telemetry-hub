@@ -56,7 +56,6 @@ BydAccount = BydCloudConfig
 @dataclass(frozen=True)
 class PollSettings:
     interval_minutes: int = 10
-    grace_minutes: int = 20
 
 
 @dataclass(frozen=True)
@@ -71,10 +70,15 @@ class ServerSettings:
 
 
 @dataclass(frozen=True)
-class WechatSettings:
-    provider: str = "none"  # none | pushplus | wecom
-    pushplus_token: str = ""
-    wecom_webhook_url: str = ""
+class EmailSettings:
+    """Charging-session email report (config.yaml `email` section)."""
+
+    enabled: bool = False
+    smtp_server: str = ""
+    smtp_port: int = 465  # SSL port; QQ/163 both use 465
+    sender_email: str = ""
+    sender_password: str = ""  # SMTP auth code (授权码), not the login password
+    receiver_emails: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -90,7 +94,7 @@ class AppConfig:
     byd_cloud: BydCloudConfig
     poll: PollSettings
     vehicles: dict[str, VehicleConfig] = field(default_factory=dict)  # key = vin (upper)
-    wechat: WechatSettings = WechatSettings()
+    email: EmailSettings = EmailSettings()
     storage: StorageSettings = StorageSettings()
 
 
@@ -180,15 +184,14 @@ def load_config(path: str | Path) -> AppConfig:
             )
         vehicles[vin] = VehicleConfig(name=name, battery_kwh=battery, charge_efficiency=efficiency)
 
-    # --- poll / api / server / wechat / storage ---
+    # --- poll / api / server / email / storage ---
     poll_raw = raw.get("poll", {}) or {}
     try:
         interval = int(poll_raw.get("interval_minutes", 10))
-        grace = int(poll_raw.get("grace_minutes", 20))
     except (TypeError, ValueError):
-        raise ConfigError("poll.interval_minutes / poll.grace_minutes must be integers") from None
-    if not (1 <= interval <= 1440) or not (1 <= grace <= 1440):
-        raise ConfigError("poll intervals out of range (minutes)")
+        raise ConfigError("poll.interval_minutes must be an integer") from None
+    if not (1 <= interval <= 1440):
+        raise ConfigError("poll.interval_minutes out of range (minutes)")
 
     api_raw = raw.get("api", {}) or {}
     token = str(api_raw.get("token") or "").strip()
@@ -203,19 +206,29 @@ def load_config(path: str | Path) -> AppConfig:
     except (TypeError, ValueError):
         raise ConfigError("server.port must be an integer") from None
 
-    wx_raw = raw.get("wechat", {}) or {}
-    provider = str(wx_raw.get("provider") or "none").strip().lower()
-    if provider not in ("none", "pushplus", "wecom"):
-        raise ConfigError(f"wechat.provider must be none|pushplus|wecom, got {provider!r}")
-    wechat = WechatSettings(
-        provider=provider,
-        pushplus_token=str(wx_raw.get("pushplus_token") or "").strip(),
-        wecom_webhook_url=str(wx_raw.get("wecom_webhook_url") or "").strip(),
+    em_raw = raw.get("email", {}) or {}
+    em_enabled = bool(em_raw.get("enabled", False))
+    receivers = tuple(
+        str(r).strip() for r in (em_raw.get("receiver_emails") or []) if str(r).strip()
     )
-    if provider == "pushplus" and _PLACEHOLDER_RE.match(wechat.pushplus_token):
-        raise ConfigError("wechat.pushplus_token 仍是占位符，请填入真实 token（或改用 provider: none）")
-    if provider == "wecom" and not wechat.wecom_webhook_url.startswith("http"):
-        raise ConfigError("wechat.wecom_webhook_url must be a full webhook URL (or use another provider)")
+    email = EmailSettings(
+        enabled=em_enabled,
+        smtp_server=str(em_raw.get("smtp_server") or "").strip(),
+        smtp_port=int(em_raw.get("smtp_port", 465)),
+        sender_email=str(em_raw.get("sender_email") or "").strip(),
+        sender_password=str(em_raw.get("sender_password") or ""),
+        receiver_emails=receivers,
+    )
+    if em_enabled:
+        missing = [
+            k for k, v in (
+                ("smtp_server", email.smtp_server),
+                ("sender_email", email.sender_email),
+                ("sender_password", email.sender_password),
+            ) if not v
+        ] or (["receiver_emails"] if not receivers else [])
+        if missing:
+            raise ConfigError(f"email.enabled=true 但缺少配置: {', '.join(missing)}")
 
     sto = raw.get("storage", {}) or {}
     storage = StorageSettings(
@@ -227,8 +240,8 @@ def load_config(path: str | Path) -> AppConfig:
         api=ApiSettings(token=token),
         server=ServerSettings(host=str(srv.get("host") or "0.0.0.0"), port=port),
         byd_cloud=byd,
-        poll=PollSettings(interval_minutes=interval, grace_minutes=grace),
+        poll=PollSettings(interval_minutes=interval),
         vehicles=vehicles,
-        wechat=wechat,
+        email=email,
         storage=storage,
     )

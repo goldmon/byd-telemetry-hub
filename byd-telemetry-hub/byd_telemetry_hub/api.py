@@ -25,7 +25,6 @@ from .config import AppConfig
 from .db import Database
 from .gpx_export import export_trip
 from .merger import merge_charge_sync
-from .notifier import Notifier, build_charge_message, send_with_retry
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -55,7 +54,7 @@ class ChargeSyncIn(BaseModel):
     timestamp: Optional[str] = None
 
 
-def create_app(config: AppConfig, db: Database, notifier: Notifier) -> FastAPI:
+def create_app(config: AppConfig, db: Database) -> FastAPI:
     app = FastAPI(title="BYD Telemetry Hub", version="0.1.0")
 
     def _check_token(x_api_token: Optional[str] = Header(default=None)) -> None:
@@ -124,17 +123,11 @@ def create_app(config: AppConfig, db: Database, notifier: Notifier) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-        # Push precise 车机精准版 cards for every affected record (this vin only).
-        pushed_ids: list[int] = []
-        vc = config.vehicles[vin]
-        for log_id in result["charge_ids"]:
-            row = db.get_charge(log_id) or {}
-            title, content = build_charge_message(vc.name, row, "车机精准版")
-            ok = await send_with_retry(notifier, title, content)
-            if ok:
-                db.mark_pushed([log_id])
-                pushed_ids.append(log_id)
-        result["pushed"] = pushed_ids
+        # 车机 BMS 校准已写入账本（bms_charged_kwh / CAR_VERIFIED）；通知统一走邮件通道。
+        _LOGGER.info(
+            "vin=%s car-side calibration merged: %d record(s) updated",
+            vin[-6:], len(result["charge_ids"]),
+        )
         return result
 
     @app.get("/api/v1/charges", dependencies=[Depends(_check_token)])

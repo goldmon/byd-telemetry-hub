@@ -28,7 +28,6 @@ byd_cloud:
 
 poll:
   interval_minutes: 10   # 云端双车轮询周期
-  grace_minutes: 20      # CLOUD_ONLY 记录多久未收到车机校准就推送“云端估算版”
 
 # 以 17 位 VIN（大写）为 Key，两台车完全隔离
 vehicles:
@@ -41,10 +40,15 @@ vehicles:
     battery_kwh: 30.08
     charge_efficiency: 0.90
 
-wechat:
-  provider: none            # none | pushplus | wecom（本地测试保持 none）
-  pushplus_token: ""        # provider=pushplus 时填写
-  wecom_webhook_url: ""     # provider=wecom 时填写完整 webhook URL
+
+# 充电结束邮件报告（可选）：每次充电结束后发送完整会话信息到邮箱
+email:
+  enabled: false            # true 启用；false 时以下字段可留空
+  smtp_server: ""           # 如 QQ 邮箱 smtp.qq.com / 163 邮箱 smtp.163.com
+  smtp_port: 465            # SSL 端口（QQ/163 均为 465）
+  sender_email: ""          # 发件人邮箱
+  sender_password: ""       # SMTP 授权码（不是登录密码！在邮箱设置→账户里生成）
+  receiver_emails: []       # 收件人列表，可多个：["a@qq.com", "b@163.com"]
 
 storage:
   db_path: "./byd_telemetry.db"

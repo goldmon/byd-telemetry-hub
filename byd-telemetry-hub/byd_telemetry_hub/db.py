@@ -2,7 +2,7 @@
 
 All timestamps are stored as UTC ISO-8601 strings ("YYYY-MM-DDTHH:MM:SSZ")
 so lexicographic comparison is chronological. Display conversion to local
-time happens in the notifier layer only.
+time happens in the presentation layers only (email report / API responses).
 
 Every query that touches per-vehicle data is filtered by ``vin`` — the two
 BYD vehicles are strictly isolated and never merged across VINs.
@@ -55,16 +55,18 @@ CREATE TABLE IF NOT EXISTS charge_logs (
   vin TEXT NOT NULL,
   start_time TEXT,
   end_time TEXT,
-  odometer_km REAL,
+  odometer_km REAL,             -- 充电时里程（车辆静止，开始=结束）
+  start_lat REAL,               -- 开始充电时纬度（充电地点）
+  start_lon REAL,               -- 开始充电时经度
+  end_lat REAL,                 -- 结束充电时纬度
+  end_lon REAL,                 -- 结束充电时经度
   start_soc REAL,
   end_soc REAL,
   bms_charged_kwh REAL,         -- NULL until car-side calibration arrives
   wall_charged_kwh REAL,        -- meter-side (billed) kWh estimate/measurement
-  source_type TEXT NOT NULL,    -- CLOUD_ONLY | CAR_VERIFIED
-  pushed_to_wechat INTEGER DEFAULT 0
+  source_type TEXT NOT NULL     -- CLOUD_ONLY | CAR_VERIFIED
 );
 CREATE INDEX IF NOT EXISTS ix_charge_vin_time ON charge_logs(vin, start_time);
-CREATE INDEX IF NOT EXISTS ix_charge_pending ON charge_logs(vin, source_type, pushed_to_wechat);
 
 -- Internal state machine persistence (survives process restarts).
 CREATE TABLE IF NOT EXISTS charge_state (
@@ -73,6 +75,11 @@ CREATE TABLE IF NOT EXISTS charge_state (
   start_soc REAL,
   last_soc REAL,
   start_time TEXT,
+  start_odometer REAL,          -- 开始充电时里程（结束充电时写入 charge_logs）
+  start_lat REAL,               -- 开始充电时纬度（充电地点）
+  start_lon REAL,               -- 开始充电时经度
+  start_time_official TEXT,     -- 云端报告的精确开始时间（chargeTime，UTC ISO）
+  power_kw REAL,                -- 会话开始时充电功率（用于反推起始 SOC）
   updated_at TEXT
 );
 """
@@ -109,7 +116,34 @@ class Database:
         self._lock = threading.RLock()
         with self._lock:
             self._conn.executescript(SCHEMA)
+            self._migrate()
             self._conn.commit()
+
+    def _migrate(self) -> None:
+        """Idempotent column additions for databases created before a schema change."""
+        def cols(table: str) -> set[str]:
+            return {r[1] for r in self._conn.execute(f"PRAGMA table_info({table})")}
+
+        for col in ("start_odometer", "start_lat", "start_lon",
+                    "start_time_official", "power_kw"):
+            if col not in cols("charge_state"):
+                self._conn.execute(f"ALTER TABLE charge_state ADD COLUMN {col} REAL")
+        # 里程合并为单列后，清理早期版本加过的 start_odometer_km
+        if "start_odometer_km" in cols("charge_logs"):
+            try:
+                self._conn.execute("ALTER TABLE charge_logs DROP COLUMN start_odometer_km")
+            except sqlite3.OperationalError:  # pragma: no cover - SQLite < 3.35
+                pass
+        for col in ("start_lat", "start_lon", "end_lat", "end_lon"):
+            if col not in cols("charge_logs"):
+                self._conn.execute(f"ALTER TABLE charge_logs ADD COLUMN {col} REAL")
+        # 微信推送通道已移除（邮件取代），清理历史索引与列
+        self._conn.execute("DROP INDEX IF EXISTS ix_charge_pending")
+        if "pushed_to_wechat" in cols("charge_logs"):
+            try:
+                self._conn.execute("ALTER TABLE charge_logs DROP COLUMN pushed_to_wechat")
+            except sqlite3.OperationalError:  # pragma: no cover - SQLite < 3.35
+                pass
 
     def close(self) -> None:
         with self._lock:
@@ -161,6 +195,19 @@ class Database:
                 (vin,),
             ).fetchone()
         return dict(row) if row else None
+
+    def snapshots_between(
+        self, vin: str, t_from: str | None, t_to: str | None
+    ) -> list[dict[str, Any]]:
+        """Cloud snapshots within [t_from, t_to] (UTC ISO), ascending."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT timestamp, soc_pct, odometer_km, is_charging, lat, lon FROM cloud_snapshots\n"
+                "WHERE vin=? AND (? IS NULL OR timestamp >= ?) AND (? IS NULL OR timestamp <= ?)\n"
+                "ORDER BY timestamp ASC, id ASC",
+                (vin, t_from, t_from, t_to, t_to),
+            ).fetchall()
+        return [dict(r) for r in rows]
 
     # ------------------------------------------------------------------
     # car_trips
@@ -226,19 +273,28 @@ class Database:
         bms_charged_kwh: float | None,
         wall_charged_kwh: float | None,
         source_type: str,
+        start_lat: float | None = None,
+        start_lon: float | None = None,
+        end_lat: float | None = None,
+        end_lon: float | None = None,
     ) -> int:
         with self._lock:
             cur = self._conn.execute(
                 """INSERT INTO charge_logs
-                   (charge_id, vin, start_time, end_time, odometer_km, start_soc, end_soc,
-                    bms_charged_kwh, wall_charged_kwh, source_type, pushed_to_wechat)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)""",
+                   (charge_id, vin, start_time, end_time, odometer_km,
+                    start_lat, start_lon, end_lat, end_lon,
+                    start_soc, end_soc, bms_charged_kwh, wall_charged_kwh, source_type)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     charge_id,
                     vin,
                     start_time,
                     end_time,
                     odometer_km,
+                    start_lat,
+                    start_lon,
+                    end_lat,
+                    end_lon,
                     start_soc,
                     end_soc,
                     bms_charged_kwh,
@@ -263,16 +319,6 @@ class Database:
                 "SELECT * FROM charge_logs WHERE vin=? AND source_type='CLOUD_ONLY' "
                 "ORDER BY start_time ASC, id ASC",
                 (vin,),
-            ).fetchall()
-        return [dict(r) for r in rows]
-
-    def pending_for_flush(self, cutoff_iso: str) -> list[dict[str, Any]]:
-        """CLOUD_ONLY records older than *cutoff_iso* that were never pushed."""
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT * FROM charge_logs WHERE source_type='CLOUD_ONLY' AND pushed_to_wechat=0 "
-                "AND end_time IS NOT NULL AND end_time <= ? ORDER BY end_time ASC",
-                (cutoff_iso,),
             ).fetchall()
         return [dict(r) for r in rows]
 
@@ -301,17 +347,6 @@ class Database:
     def delete_charge(self, log_id: int) -> None:
         with self._lock:
             self._conn.execute("DELETE FROM charge_logs WHERE id=?", (log_id,))
-            self._conn.commit()
-
-    def mark_pushed(self, log_ids: list[int]) -> None:
-        if not log_ids:
-            return
-        marks = ",".join("?" for _ in log_ids)
-        with self._lock:
-            self._conn.execute(
-                f"UPDATE charge_logs SET pushed_to_wechat=1 WHERE id IN ({marks})",
-                list(log_ids),
-            )
             self._conn.commit()
 
     def count_charges(self, vin: str) -> int:
@@ -346,6 +381,11 @@ class Database:
         start_soc: float | None = _KEEP,  # type: ignore[valid-type]
         last_soc: float | None = _KEEP,   # type: ignore[valid-type]
         start_time: str | None = _KEEP,   # type: ignore[valid-type]
+        start_odometer: float | None = _KEEP,  # type: ignore[valid-type]
+        start_lat: float | None = _KEEP,       # type: ignore[valid-type]
+        start_lon: float | None = _KEEP,       # type: ignore[valid-type]
+        start_time_official: str | None = _KEEP,  # type: ignore[valid-type]
+        power_kw: float | None = _KEEP,          # type: ignore[valid-type]
     ) -> None:
         """Upsert the per-vin charging state. ``_KEEP`` sentinel keeps old value."""
         with self._lock:
@@ -366,15 +406,34 @@ class Database:
                 if start_time is not _KEEP and start_time is not None
                 else (existing or {}).get("start_time")
             )
+            def keep(new_val: Any, key: str) -> Any:
+                if new_val is not _KEEP and new_val is not None:
+                    return new_val
+                return (existing or {}).get(key)
+
+            new_start_odometer = keep(start_odometer, "start_odometer")
+            new_start_lat = keep(start_lat, "start_lat")
+            new_start_lon = keep(start_lon, "start_lon")
+            new_official = keep(start_time_official, "start_time_official")
+            new_power_kw = keep(power_kw, "power_kw")
             self._conn.execute(
-                """INSERT INTO charge_state (vin, is_charging, start_soc, last_soc, start_time, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?)
+                """INSERT INTO charge_state (vin, is_charging, start_soc, last_soc, start_time,
+                    start_odometer, start_lat, start_lon, start_time_official, power_kw,
+                    updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT(vin) DO UPDATE SET
                      is_charging=excluded.is_charging,
                      start_soc=excluded.start_soc,
                      last_soc=excluded.last_soc,
                      start_time=excluded.start_time,
+                     start_odometer=excluded.start_odometer,
+                     start_lat=excluded.start_lat,
+                     start_lon=excluded.start_lon,
+                     start_time_official=excluded.start_time_official,
+                     power_kw=excluded.power_kw,
                      updated_at=excluded.updated_at""",
-                (vin, cur_is, new_start_soc, new_last_soc, new_start_time, utcnow_iso()),
+                (vin, cur_is, new_start_soc, new_last_soc, new_start_time,
+                 new_start_odometer, new_start_lat, new_start_lon,
+                 new_official, new_power_kw, utcnow_iso()),
             )
             self._conn.commit()

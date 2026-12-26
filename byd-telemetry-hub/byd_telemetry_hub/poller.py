@@ -12,30 +12,30 @@ lose "charging started" context):
                   estimated wall kWh = ((end-start)/100) * battery_kwh / eff.
 * unknown (None, asleep car): never triggers a transition.
 
-A separate cheap tick calls :meth:`Poller.flush_pending_pushes` which pushes
-"云端估算版" WeChat cards for CLOUD_ONLY rows older than ``grace_minutes``
-(20) that the head unit has not calibrated yet.
+On close, an email report with the full session summary is sent to the
+configured recipients (see :mod:`.email_report`); WeChat push was removed —
+the mail channel carries all notification duties now.
 """
 
 from __future__ import annotations
 
 import logging
 import uuid
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from .byd_cloud_client import AbstractCloudClient, CloudSnapshot
 from .config import AppConfig
-from .db import _KEEP, Database, iso_minus_minutes
-from .notifier import Notifier, build_charge_message, send_with_retry
+from .db import _KEEP, Database
+from .email_report import build_charge_report_email, send_charge_email
 
 _LOGGER = logging.getLogger(__name__)
 
 
 class Poller:
-    def __init__(self, client: AbstractCloudClient, db: Database, notifier: Notifier, config: AppConfig):
+    def __init__(self, client: AbstractCloudClient, db: Database, config: AppConfig):
         self._client = client
         self._db = db
-        self._notifier = notifier
         self._config = config
 
     # ------------------------------------------------------------------
@@ -75,7 +75,7 @@ class Poller:
                 lon=snap.lon,
                 raw_json=snap.raw_json,
             )
-            closed = self._advance_state_machine(vin, snap)
+            closed = await self._advance_state_machine(vin, snap)
             summary[vin] = {
                 "status": "ok",
                 "soc_pct": snap.soc_pct,
@@ -85,7 +85,7 @@ class Poller:
         return summary
 
     # ------------------------------------------------------------------
-    def _advance_state_machine(self, vin: str, snap: CloudSnapshot) -> int | None:
+    async def _advance_state_machine(self, vin: str, snap: CloudSnapshot) -> int | None:
         """Advance the per-vin charging state machine. Returns new charge id or None."""
         db = self._db
         vc = self._config.vehicles[vin]
@@ -99,22 +99,63 @@ class Poller:
             return None  # asleep/unknown — never guess transitions
 
         if cur and not prev:
-            db.set_charge_state(vin, True, start_soc=snap.soc_pct, last_soc=snap.soc_pct, start_time=snap.timestamp)
+            def _utc(ts: str) -> datetime:
+                return datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+
+            start_time_official = None  # type: ignore[assignment]
+            power_kw: float | None = None
+            try:
+                info = await self._client.fetch_charge_info(vin) or {}
+                ct = str(info.get("chargeTime") or "")
+                if len(ct) == 5 and ct[2] == ":" and ct[:2].isdigit() and ct[3:].isdigit():
+                    det = _utc(snap.timestamp)
+                    local = det + timedelta(hours=8)  # BYD CN reports Beijing time (UTC+8)
+                    cand = local.replace(hour=int(ct[:2]), minute=int(ct[3:5]),
+                                         second=0, microsecond=0) - timedelta(hours=8)
+                    if timedelta(0) <= det - cand <= timedelta(minutes=10):
+                        start_time_official = cand.strftime("%Y-%m-%dT%H:%M:%SZ")
+                p = info.get("chargingPower")
+                try:
+                    power_kw = float(p) if str(p) not in ("", "-1", "0", "None") else None
+                except (TypeError, ValueError):
+                    pass
+            except Exception as exc:  # noqa: BLE001 - official time is best-effort enrichment
+                _LOGGER.debug("charge info fetch failed (vin=%s): %s",
+                              vin[-6:], str(exc).splitlines()[0][:80])
+
+            est_soc = snap.soc_pct
+            if start_time_official and power_kw and vc.battery_kwh and snap.soc_pct is not None:
+                delay_min = (_utc(snap.timestamp) - _utc(start_time_official)).total_seconds() / 60.0
+                est_soc = round(snap.soc_pct - power_kw / vc.battery_kwh * 100.0 * delay_min, 1)
+
+            db.set_charge_state(
+                vin, True,
+                start_soc=est_soc, last_soc=snap.soc_pct,
+                start_time=snap.timestamp, start_odometer=snap.odometer_km,
+                start_lat=snap.lat, start_lon=snap.lon,
+                start_time_official=start_time_official, power_kw=power_kw,
+            )
             _LOGGER.info("vin=%s charging STARTED (soc=%.1f%%)", vin[-6:], snap.soc_pct or -1)
         elif cur and prev:
             db.set_charge_state(vin, True, last_soc=snap.soc_pct if snap.soc_pct is not None else _KEEP)
         elif not cur and prev:
-            return self._close_charge(vin, vc.battery_kwh, vc.charge_efficiency, st or {}, snap)
+            return await self._close_charge(vin, vc.battery_kwh, vc.charge_efficiency, st or {}, snap)
         # False -> False: nothing to do.
         return None
 
-    def _close_charge(
+    async def _close_charge(
         self, vin: str, battery_kwh: float | None, efficiency: float,
         st: dict[str, Any], snap: CloudSnapshot,
     ) -> int | None:
         db = self._db
         start_soc = st.get("start_soc")
         end_soc = snap.soc_pct if snap.soc_pct is not None else st.get("last_soc")
+
+        # 拔枪后立刻开走时，检测时刻的 SOC 已被行驶消耗——回退到充电中最后确认值。
+        start_odo = st.get("start_odometer")
+        if (snap.odometer_km is not None and start_odo is not None
+                and snap.odometer_km > start_odo):
+            end_soc = st.get("last_soc") or end_soc
 
         if start_soc is None or end_soc is None or end_soc <= start_soc:
             _LOGGER.warning(
@@ -131,9 +172,11 @@ class Poller:
             log_id = db.create_charge_log(
                 charge_id=charge_id,
                 vin=vin,
-                start_time=st.get("start_time"),
+                start_time=st.get("start_time_official") or st.get("start_time"),
                 end_time=snap.timestamp,
-                odometer_km=snap.odometer_km,
+                odometer_km=st.get("start_odometer") or snap.odometer_km,
+                start_lat=st.get("start_lat"), start_lon=st.get("start_lon"),
+                end_lat=snap.lat, end_lon=snap.lon,
                 start_soc=start_soc,
                 end_soc=end_soc,
                 bms_charged_kwh=None,  # unknown until car-side calibration arrives
@@ -144,22 +187,17 @@ class Poller:
                 "vin=%s charging CLOSED: soc %.0f%% -> %.0f%%, est wall=%.2f kWh (id=%d)",
                 vin[-6:], start_soc, end_soc, wall if wall is not None else -1, log_id,
             )
+
+            # --- 邮件报告（尽力而为，失败不影响账本）---
+            es = self._config.email
+            if es.enabled:
+                row = db.get_charge(log_id) or {}
+                snaps = db.snapshots_between(
+                    vin, st.get("start_time_official") or st.get("start_time"), snap.timestamp,
+                )
+                name = self._config.vehicles[vin].name if vin in self._config.vehicles else vin
+                subject, body = build_charge_report_email(name, row, snaps)
+                await send_charge_email(es, subject, body)
         db.set_charge_state(vin, False, last_soc=snap.soc_pct)
         return log_id
 
-    # ------------------------------------------------------------------
-    async def flush_pending_pushes(self, grace_minutes: int | None = None) -> list[int]:
-        """Push 云端估算版 cards for stale uncalibrated CLOUD_ONLY rows. Returns pushed ids."""
-        grace = grace_minutes if grace_minutes is not None else self._config.poll.grace_minutes
-        cutoff = iso_minus_minutes(grace)
-        pending = self._db.pending_for_flush(cutoff)
-        pushed: list[int] = []
-        for row in pending:
-            vc = self._config.vehicles.get(row["vin"])
-            name = vc.name if vc else row["vin"]
-            title, content = build_charge_message(name, row, "云端估算版")
-            ok = await send_with_retry(self._notifier, title, content)
-            if ok:
-                self._db.mark_pushed([row["id"]])
-                pushed.append(row["id"])
-        return pushed

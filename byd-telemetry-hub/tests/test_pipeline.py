@@ -8,8 +8,8 @@ Covers the two-vehicle isolation contract:
 5. cross-vehicle isolation (VIN_A vs VIN_B never mix)
 6. trip upload idempotency + per-vin GPX export directories
 7. X-API-Token auth (missing / wrong -> 401; unknown vin -> 400)
-8. 20-minute grace fallback push for stale CLOUD_ONLY rows
-9. byd_cloud_client has no Home Assistant dependency
+8. byd_cloud_client has no Home Assistant dependency
+9. close after drive-away falls back to last confirmed while-charging SOC
 
 Run:  python -m pytest tests/test_pipeline.py -q
    or: python test_pipeline.py
@@ -44,10 +44,8 @@ from byd_telemetry_hub.config import (  # noqa: E402
     ServerSettings,
     StorageSettings,
     VehicleConfig,
-    WechatSettings,
 )
-from byd_telemetry_hub.db import Database, iso_minus_minutes  # noqa: E402
-from byd_telemetry_hub.notifier import Notifier  # noqa: E402
+from byd_telemetry_hub.db import Database  # noqa: E402
 from byd_telemetry_hub.poller import Poller  # noqa: E402
 
 VIN_A = "A" + "B" * 16  # 17 chars
@@ -56,14 +54,6 @@ TOKEN = "test-token-123"
 
 
 # ----------------------------------------------------------------------
-class CaptureNotifier(Notifier):
-    def __init__(self) -> None:
-        self.sent: list[tuple[str, str]] = []
-
-    async def send(self, title: str, content: str) -> bool:
-        self.sent.append((title, content))
-        return True
-
 
 def S(is_charging: bool | None, soc: float | None, odo: float | None = None, ts: str = "2026-01-01T00:00:00Z") -> dict:
     """Snapshot shorthand."""
@@ -108,20 +98,18 @@ def make_env(tmp_path: Path, scripts: dict[str, list[dict]] | None = None):
         api=ApiSettings(token=TOKEN),
         server=ServerSettings(host="127.0.0.1", port=8099),
         byd_cloud=BydCloudConfig(username="user@example.com", password="secret"),
-        poll=PollSettings(interval_minutes=10, grace_minutes=20),
+        poll=PollSettings(interval_minutes=10),
         vehicles={
             VIN_A: VehicleConfig(name="宋L DM-i", battery_kwh=18.3, charge_efficiency=0.90),
             VIN_B: VehicleConfig(name="第二台比亚迪", battery_kwh=60.0, charge_efficiency=0.90),
         },
-        wechat=WechatSettings(provider="none"),
         storage=StorageSettings(db_path=str(tmp_path / "t.db"), gpx_dir=str(tmp_path / "gpx_exports")),
     )
     db = Database(config.storage.db_path)
-    notifier = CaptureNotifier()
     client = FakeCloudClient(scripts or {VIN_A: [], VIN_B: []})
-    poller = Poller(client, db, notifier, config)
-    app = create_app(config, db, notifier)
-    return {"config": config, "db": db, "notifier": notifier, "client": client,
+    poller = Poller(client, db, config)
+    app = create_app(config, db)
+    return {"config": config, "db": db, "client": client,
             "poller": poller, "app": app, "http": TestClient(app)}
 
 
@@ -131,12 +119,14 @@ def run_polls(poller: Poller, n: int) -> None:
 
 
 # One full charge cycle for VIN_A (20% idle -> 35/60 charging -> 85% done).
+# One full charge cycle for VIN_A (20% idle -> 35/60 charging -> 85% done).
+# Odometer stays constant: the car is parked while charging.
 CYCLE_A = [S(False, 20.0, odo=1000.0), S(True, 35.0, odo=1000.0),
-           S(True, 60.0, odo=1000.0), S(False, 85.0, odo=1042.7)]
+           S(True, 60.0, odo=1000.0), S(False, 85.0, odo=1000.0)]
 
 
 def run_cycle_a(env) -> None:
-    env["client"].scripts[VIN_A] = list(CYCLE_A) + [S(False, 85.0, odo=1042.7)] * 3
+    env["client"].scripts[VIN_A] = list(CYCLE_A) + [S(False, 85.0, odo=1000.0)] * 3
     run_polls(env["poller"], len(CYCLE_A))
 
 
@@ -154,7 +144,7 @@ def test_1_cloud_charge_cycle_creates_clog_only(tmp_path):
     # wall = ((85-35)/100) * 18.3 / 0.9 = 10.166... -> 10.17
     assert row["wall_charged_kwh"] == round(((85 - 35) / 100.0) * 18.3 / 0.9, 2) == 10.17
     assert row["bms_charged_kwh"] is None
-    assert row["odometer_km"] == 1042.7
+    assert row["odometer_km"] == 1000.0  # start-of-session odometer (car stationary while charging)
     # snapshot isolation: both account vehicles get rows, but strictly per-vin
     with env["db"]._lock:
         conn = env["db"]._conn
@@ -189,20 +179,18 @@ def test_2_merge_case_a_single_pending(tmp_path):
     assert row["bms_charged_kwh"] == 16.58
     assert row["wall_charged_kwh"] == round(16.58 / 0.9, 2) == 18.42
     assert row["odometer_km"] == 12345.7  # precise to 0.1 km from the head unit
-    assert row["pushed_to_wechat"] == 1
-    assert any("车机精准版" in c for _, c in env["notifier"].sent)
 
 
 def test_3_merge_case_b_multi_pending_weighted_split(tmp_path):
     # Two full charge days without opening the App: deltas 40% and 30%.
     cycle_b = [
         S(False, 10.0, odo=55000.0), S(True, 20.0, odo=55000.0), S(True, 40.0, odo=55000.0),
-        S(False, 60.0, odo=55300.0),          # closes r1: 20 -> 60 (delta 40)
-        S(True, 60.0, odo=55300.0),           # starts r2 at 60
-        S(False, 90.0, odo=55480.0),          # closes r2: 60 -> 90 (delta 30)
+        S(False, 60.0, odo=55000.0),          # closes r1: 20 -> 60 (delta 40); parked while charging
+        S(True, 60.0, odo=55300.0),           # starts r2 at 60 (drove to another charger)
+        S(False, 90.0, odo=55300.0),          # closes r2: 60 -> 90 (delta 30); parked while charging
     ]
     env = make_env(tmp_path)
-    env["client"].scripts[VIN_B] = cycle_b + [S(False, 90.0, odo=55480.0)] * 2
+    env["client"].scripts[VIN_B] = cycle_b + [S(False, 90.0, odo=55300.0)] * 2
     run_polls(env["poller"], len(cycle_b))
 
     pending = env["db"].list_pending(VIN_B)
@@ -234,8 +222,7 @@ def test_3_merge_case_b_multi_pending_weighted_split(tmp_path):
         assert r["wall_charged_kwh"] == round(r["bms_charged_kwh"] / 0.9, 2)
     # only the LAST record gets the precise head-unit odometer; first keeps cloud value
     assert rows[1]["odometer_km"] == 55555.5
-    assert rows[0]["odometer_km"] == 55300.0
-    assert len(env["notifier"].sent) == 2 and all("车机精准版" in c for _, c in env["notifier"].sent)
+    assert rows[0]["odometer_km"] == 55000.0  # start-of-session odometer
 
 
 def test_4_merge_case_c_zero_pending(tmp_path):
@@ -382,32 +369,6 @@ def test_7_token_auth(tmp_path):
     assert env["http"].get("/healthz").status_code == 200
 
 
-def test_8_grace_fallback_push(tmp_path):
-    env = make_env(tmp_path)
-    run_cycle_a(env)  # fresh CLOUD_ONLY row (end_time in the past -> older than grace)
-
-    # A second, RECENT uncalibrated record must NOT be pushed yet.
-    recent_id = env["db"].create_charge_log(
-        charge_id=str(uuid.uuid4()), vin=VIN_A,
-        start_time="2026-01-05T00:00:00Z", end_time=iso_minus_minutes(5),
-        odometer_km=900.0, start_soc=30.0, end_soc=70.0,
-        bms_charged_kwh=None, wall_charged_kwh=8.12, source_type="CLOUD_ONLY",
-    )
-
-    pushed = asyncio.run(env["poller"].flush_pending_pushes())
-    assert recent_id not in pushed  # only the stale one is due
-    old_row = env["db"].list_pending(VIN_A)
-    old_rows_due = [r for r in old_row if r["id"] != recent_id]
-    assert len(old_rows_due) == 1 and old_rows_due[0]["pushed_to_wechat"] == 1
-
-    est_msgs = [(t, c) for t, c in env["notifier"].sent if "云端估算版" in c]
-    assert len(est_msgs) == 1
-    assert "宋L DM-i" in est_msgs[0][0] and "小熊油耗填报" in est_msgs[0][0]
-
-    # recent row untouched
-    rec = env["db"].get_charge(recent_id)
-    assert rec["pushed_to_wechat"] == 0
-
 
 def test_9_no_homeassistant_dependency():
     import byd_telemetry_hub.byd_cloud_client as mod  # noqa: F401
@@ -419,3 +380,22 @@ def test_9_no_homeassistant_dependency():
 
 if __name__ == "__main__":  # allow `python test_pipeline.py`
     sys.exit(pytest.main([__file__, "-v"]))
+
+
+def test_10_close_after_driveaway_falls_back_to_last_charging_soc(tmp_path):
+    """Unplug + drive away within one poll interval → the detected SOC has already
+    been consumed by driving; the ledger must keep the last confirmed while-charging
+    value as end_soc instead of the post-drive reading."""
+    cycle = [S(False, 10.0, odo=2000.0), S(True, 30.0, odo=2000.0),
+             S(True, 50.0, odo=2000.0),          # last confirmed while charging: 50%
+             S(False, 47.0, odo=2015.0)]         # unplugged + drove ~15 km → SOC dropped to 47%
+    env = make_env(tmp_path)
+    env["client"].scripts[VIN_A] = list(cycle) + [S(False, 47.0, odo=2015.0)] * 3
+    run_polls(env["poller"], len(cycle))
+
+    rows = env["db"].list_recent(VIN_A)
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["start_soc"] == 30.0
+    assert row["end_soc"] == 50.0               # NOT the post-drive 47%
+    assert row["odometer_km"] == 2000.0         # start-of-session odometer

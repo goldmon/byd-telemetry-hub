@@ -26,7 +26,6 @@ async def _main() -> None:
     from byd_telemetry_hub.byd_cloud_client import PybydCloudClient
     from byd_telemetry_hub.config import ConfigError, load_config
     from byd_telemetry_hub.db import Database
-    from byd_telemetry_hub.notifier import build_notifier
     from byd_telemetry_hub.poller import Poller
 
     cfg_path = os.environ.get("BYD_TELEMETRY_CONFIG", "./config.yaml")
@@ -37,10 +36,9 @@ async def _main() -> None:
         raise SystemExit(2) from exc
 
     db = Database(config.storage.db_path)
-    notifier = build_notifier(config.wechat)
     client = PybydCloudClient(config.byd_cloud)  # lazy connect; cloud down != API down
-    poller = Poller(client, db, notifier, config)
-    app = create_app(config, db, notifier)
+    poller = Poller(client, db, config)
+    app = create_app(config, db)
 
     scheduler = AsyncIOScheduler(timezone=config.byd_cloud.time_zone)
     scheduler.add_job(
@@ -48,14 +46,6 @@ async def _main() -> None:
         "interval",
         minutes=config.poll.interval_minutes,
         id="poll_vehicles",
-        max_instances=1,
-        coalesce=True,
-    )
-    scheduler.add_job(
-        poller.flush_pending_pushes,
-        "interval",
-        seconds=60,
-        id="flush_pending_pushes",
         max_instances=1,
         coalesce=True,
     )

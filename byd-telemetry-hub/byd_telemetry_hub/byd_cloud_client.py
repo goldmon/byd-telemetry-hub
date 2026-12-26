@@ -107,6 +107,9 @@ class AbstractCloudClient(abc.ABC):
     @abc.abstractmethod
     async def fetch_snapshot(self, vin: str) -> CloudSnapshot: ...
 
+    async def fetch_charge_info(self, vin: str) -> dict[str, Any]:  # pragma: no cover - trivial default
+        return {}
+
 
 class PybydCloudClient(AbstractCloudClient):
     """Async BYD cloud client backed by the ``pybyd`` package."""
@@ -364,5 +367,18 @@ class PybydCloudClient(AbstractCloudClient):
                 lon=lon,
                 raw_json=raw,
             )
+
+        return await self._call_with_reauth(vin, _do)
+
+    async def fetch_charge_info(self, vin: str) -> dict[str, Any]:
+        """Raw smart-charge endpoint payload (soc, chargingState, chargeTime, power).
+
+        ``chargeTime`` is the cloud-reported session start time (local HH:MM);
+        used to correct polling-lag error in the recorded starting SOC.
+        """
+        async def _do(client):
+            car = await client.get_car(vin)
+            cs = await car.update_charging()
+            return getattr(cs, "raw", {}) or {}
 
         return await self._call_with_reauth(vin, _do)

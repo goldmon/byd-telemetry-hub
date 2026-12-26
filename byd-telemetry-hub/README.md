@@ -7,7 +7,7 @@
 - **充电账本**：按 VIN 独立维护充电状态机，云端估算（SOC 差值 × 电池容量）与
   车机 BMS 实测数据合并（A/B/C 三种情形 + 跨天多次充电的加权拆分），
   形成「小熊油耗」风格的充电记录；
-- **微信推送**：开始/结束充电时推送格式化卡片（PushPlus 或企业微信群机器人 Webhook）；
+- **邮件通知**：充电结束后自动发送完整会话报告（SMTP，如 QQ 邮箱）——起止时间、电量变化、里程、GPS 充电地点（附地图链接）、估算度数、期间每轮快照明细；
 - **车机上报 API**：FastAPI 端点（`X-API-Token` 保护）接收车机 App 上传的行程与充电数据，
   作为云端数据的校准源（精确里程、BMS 度数）；
 - **GPX 轨迹导出**：按 VIN 生成 GPX 文件。
@@ -21,7 +21,7 @@ byd_telemetry_hub/
 ├── byd_cloud_client.py  # pybyd 生命周期封装：懒启动、auth 失败自动重登、guest 声明注册、降级模式
 ├── poller.py            # 轮询调度（APScheduler）+ 充电状态机
 ├── merger.py            # 云端估算 × BMS 实测合并逻辑
-├── notifier.py          # PushPlus / 企业微信 Webhook 推送
+├── email_report.py      # 充电结束 SMTP 邮件报告（QQ/163 等）
 ├── api.py               # FastAPI：车机上报 + /healthz
 ├── gpx_export.py        # GPX 轨迹导出（gpxpy）
 └── healthcheck.py       # 健康检查
@@ -72,7 +72,7 @@ journalctl -u byd-telemetry -f           # 观察轮询日志
 | `vehicles.<VIN>.battery_kwh` | **必填**：电池容量 kWh，SOC→度数估算的换算基准 |
 | `poll.interval_minutes` | 轮询间隔（默认建议 ≥2；频繁 code=224 时调大） |
 | `api.token` | 车机上报 API 的 `X-API-Token`（随机长字符串） |
-| `wechat.*` | PushPlus token 或企业微信 Webhook URL，二选一 |
+| `email.*` | 充电结束邮件报告的 SMTP 配置（服务器/端口/发件人/授权码/收件人列表），enabled=false 时可不填 |
 
 ## 数据模型
 
