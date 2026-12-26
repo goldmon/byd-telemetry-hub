@@ -137,7 +137,7 @@ class Database:
                 self._conn.execute("ALTER TABLE charge_logs DROP COLUMN start_odometer_km")
             except sqlite3.OperationalError:  # pragma: no cover - SQLite < 3.35
                 pass
-        for col in ("start_lat", "start_lon", "end_lat", "end_lon"):
+        for col in ("start_lat", "start_lon", "end_lat", "end_lon", "cost_yuan"):
             if col not in cols("charge_logs"):
                 self._conn.execute(f"ALTER TABLE charge_logs ADD COLUMN {col} REAL")
         # 微信推送通道已移除（邮件取代），清理历史索引与列
@@ -276,6 +276,7 @@ class Database:
         bms_charged_kwh: float | None,
         wall_charged_kwh: float | None,
         source_type: str,
+        cost_yuan: float | None = None,
         start_lat: float | None = None,
         start_lon: float | None = None,
         end_lat: float | None = None,
@@ -286,8 +287,9 @@ class Database:
                 """INSERT INTO charge_logs
                    (charge_id, vin, start_time, end_time, odometer_km,
                     start_lat, start_lon, end_lat, end_lon,
-                    start_soc, end_soc, bms_charged_kwh, wall_charged_kwh, source_type)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    start_soc, end_soc, bms_charged_kwh, wall_charged_kwh,
+                    source_type, cost_yuan)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     charge_id,
                     vin,
@@ -303,6 +305,7 @@ class Database:
                     bms_charged_kwh,
                     wall_charged_kwh,
                     source_type,
+                    cost_yuan,
                 ),
             )
             self._conn.commit()

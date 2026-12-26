@@ -128,10 +128,10 @@ async function load(){
       }
       if(v.charges_recent?.length){
         statsHtml += `<div class="note" style="margin:8px 0 4px">充电账本（最近 ${v.charges_recent.length} / 共 ${v.charges_total} 笔）</div>
-          <table><tr><th>开始</th><th>结束</th><th>SOC</th><th>估算墙侧kWh</th><th>里程km</th><th>来源</th></tr>
+          <table><tr><th>开始</th><th>结束</th><th>SOC</th><th>估算墙侧kWh</th><th>成本(元)</th><th>里程km</th><th>来源</th></tr>
           ${v.charges_recent.map(c=>`<tr><td>${esc(fmtTs(c.start_time))}</td><td>${esc(fmtTs(c.end_time))}</td>
             <td class="val">${c.start_soc??"—"}% → ${c.end_soc??"—"}%</td>
-            <td>${c.wall_charged_kwh==null?"—":c.wall_charged_kwh+"（净 "+(c.bms_charged_kwh? c.bms_charged_kwh:"—")+"）"}</td>
+            <td class="val">${c.wall_charged_kwh!=null?`${c.wall_charged_kwh.toFixed(2)}${c.bms_charged_kwh?`（净 ${c.bms_charged_kwh}）`:""}`:"—"} ${c.cost_yuan!=null?`<span style="color:var(--ok)">≈${c.cost_yuan.toFixed(2)}元</span>`:""}</td>
             <td>${c.odometer_km==null?"—":Math.round(c.odometer_km)}</td><td class="note">${esc(c.source_type)}</td></tr>`).join("")}</table>`;
       } else statsHtml += `<div class="empty">暂无充电账本记录</div>`;
     }

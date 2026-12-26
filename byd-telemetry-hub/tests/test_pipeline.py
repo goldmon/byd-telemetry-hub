@@ -539,6 +539,42 @@ def test_16_seagull_close_on_connect_state_zero(tmp_path):
     assert row["start_soc"] == 35.0 and row["end_soc"] == 80.0
 
 
+def test_18_shandong_tariff_cost_on_close(tmp_path):
+    """山东五段式分时电价：时段边界 + 关账时自动计费写入 charge_logs.cost_yuan。"""
+    from datetime import datetime
+    from byd_telemetry_hub.tariff import band_at, session_cost
+
+    # --- 12月边界（北京时间）---
+    assert band_at(datetime(2026, 12, 26, 10, 59)) == "low_valley"
+    assert band_at(datetime(2026, 12, 26, 11, 0)) == "deep_valley"   # 深谷开始
+    assert band_at(datetime(2026, 12, 26, 14, 0)) == "low_valley"     # 深谷结束回谷
+    assert band_at(datetime(2026, 12, 26, 7, 0)) == "peak"            # 固定低谷到7:00止→峰开始
+    assert band_at(datetime(2026, 12, 26, 6, 59)) == "low_valley"
+    assert band_at(datetime(2026, 12, 26, 23, 0)) == "low_valley"     # 固定窗口
+    assert band_at(datetime(2026, 7, 15, 12, 0)) == "flat"            # 7-8月白天无谷段→平
+
+    # --- 真实会话复算：12/26 10:56–15:31（北京）23.64kWh → 大部分深谷 ≈7元 ---
+    cost, splits = session_cost(
+        datetime(2026, 12, 26, 10, 56), datetime(2026, 12, 26, 15, 31), 23.64)
+    assert cost is not None and 6.5 < cost < 7.8, f"unexpected cost {cost}"
+    top = max(splits, key=lambda s: s.minutes)
+    assert top.band == "deep_valley" and top.minutes == 180
+
+    # --- 关账链路：cost_yuan 写入 charge_logs ---
+    env = make_env(tmp_path)
+    # 注意：时间戳必须递增（start<end），否则 session_cost 视为零时长返回 None
+    seq = [
+        S(True, 35.0, odo=2000.0, ts="2026-01-01T00:00:00Z"),
+        {"is_charging": None, "soc_pct": 80.0, "odometer_km": 2000.0,
+         "timestamp": "2026-01-01T00:04:00Z", "raw_json": {}},
+    ]
+    env["client"].scripts[VIN_A] = seq + [S(False, 85.0, odo=2000.0, ts="2026-01-01T00:08:00Z")] * 3
+    run_polls(env["poller"], len(seq) + 1)
+    row = env["db"].list_pending(VIN_A)[0]
+    assert row["wall_charged_kwh"] is not None
+    assert row["cost_yuan"] is not None and row["cost_yuan"] > 0, "close must compute tariff cost"
+
+
 def test_17_active_session_unknown_state_still_refreshes_last_soc(tmp_path):
     """2026-12-26: 满电后云端报 unknown(15) 但枪仍插着。
 
