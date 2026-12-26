@@ -78,7 +78,13 @@ class FakeCloudClient(AbstractCloudClient):
     async def list_vehicles(self) -> list[VehicleInfo]:
         return [VehicleInfo(vin=vin) for vin in self.scripts]
 
-    async def fetch_snapshot(self, vin: str) -> CloudSnapshot:
+    async def fetch_snapshot(
+        self,
+        vin: str,
+        *,
+        fetch_gps: bool = True,
+        fetch_charging: bool = True,
+    ) -> CloudSnapshot:
         seq = self.scripts.get(vin) or []
         if len(seq) > 1:
             d = dict(seq.pop(0))
@@ -95,6 +101,10 @@ class FakeCloudClient(AbstractCloudClient):
             fuel_range_km=d.get("fuel_range_km"),
             fuel_pct=d.get("fuel_pct"),
             is_charging=d.get("is_charging"),
+            # model reality: coordinates only exist when the GPS call was made
+            lat=36.5 if fetch_gps else None,
+            lon=119.0 if fetch_gps else None,
+            raw_json=d.get("raw_json"),
         )
 
 
@@ -405,6 +415,156 @@ def test_10_close_after_driveaway_falls_back_to_last_charging_soc(tmp_path):
     assert row["start_soc"] == 30.0
     assert row["end_soc"] == 50.0               # NOT the post-drive 47%
     assert row["odometer_km"] == 2000.0         # start-of-session odometer
+
+
+def test_12_vehicle_list_failure_does_not_block_polling(tmp_path):
+    """code=224 on the account-level vehicle list must NOT block data polling.
+
+    2026-12-26 incident: a persistent code=224 on /app/auth/getAllListByUserId
+    aborted every cycle for 65 minutes because poll_once() returned early. VINs
+    are known from config — the list is only used to validate account membership.
+    """
+    env = make_env(tmp_path)
+
+    class BrokenListClient(FakeCloudClient):
+        async def list_vehicles(self):  # noqa: D102 - test double
+            raise RuntimeError("code=224 message=网络繁忙，请稍后再试")
+
+    client = BrokenListClient({VIN_A: [S(False, 50.0, odo=100.0)], VIN_B: []})
+    poller = Poller(client, env["db"], env["config"])
+    summary = asyncio.run(poller.poll_once())
+
+    assert summary.get(VIN_A, {}).get("status") == "ok", "polling must continue without the list"
+    row = env["db"].latest_snapshot(VIN_A)
+    assert row is not None and row["soc_pct"] == 50.0
+
+
+def test_13_gps_idle_gating(tmp_path):
+    """Parked car (speed=0 in last snapshot) skips GPS until gps_idle_minutes elapse."""
+    env = make_env(tmp_path)
+    client: FakeCloudClient = env["client"]
+    seen: dict[str, list[bool]] = {}
+
+    orig = client.fetch_snapshot
+
+    async def spy(vin, *, fetch_gps=True, fetch_charging=True):
+        seen.setdefault(vin, []).append(fetch_gps)
+        return await orig(vin, fetch_gps=fetch_gps, fetch_charging=fetch_charging)
+
+    client.fetch_snapshot = spy  # type: ignore[method-assign]
+    poller = env["poller"]
+
+    # first cycle: no prior GPS record -> must fetch (both vehicles)
+    asyncio.run(poller.poll_once())
+    assert seen[VIN_A] == [True]
+
+    # second cycle immediately after, car parked (fake snapshots carry speed=None in raw)
+    # and idle window not elapsed -> skip
+    asyncio.run(poller.poll_once())
+    assert seen[VIN_A] == [True, False], f"expected GPS skipped on 2nd cycle, got {seen}"
+
+
+def _charging_spy(env):
+    """Wrap the fake client to record the fetch_charging flag per vin."""
+    client = env["client"]
+    seen: dict[str, list[bool]] = {}
+    orig = client.fetch_snapshot
+
+    async def spy(vin, *, fetch_gps=True, fetch_charging=True):
+        seen.setdefault(vin, []).append(fetch_charging)
+        return await orig(vin, fetch_gps=fetch_gps, fetch_charging=fetch_charging)
+
+    client.fetch_snapshot = spy  # type: ignore[method-assign]
+    return seen
+
+
+def _seed_driving_snapshot(db: Database, vin: str) -> None:
+    db.insert_snapshot(
+        vin=vin,
+        timestamp="2026-01-01T00:00:00Z",
+        odometer_km=1.0,
+        soc_pct=50.0,
+        ev_range_km=None,
+        fuel_range_km=None,
+        is_charging=False,
+        raw_json={"realtime": {"speed": 30}},
+    )
+
+
+def test_14_charging_endpoint_skipped_while_driving_idle(tmp_path):
+    """Not charging + last cycle speed>0 -> smart-charge endpoint skipped (海鸥 case)."""
+    env = make_env(tmp_path)
+    seen = _charging_spy(env)
+    _seed_driving_snapshot(env["db"], VIN_A)
+
+    asyncio.run(env["poller"].poll_once())
+    assert seen[VIN_A] == [False], "driving + idle session -> charging endpoint must be skipped"
+
+
+def test_15_charging_endpoint_always_during_active_session(tmp_path):
+    """Active charge session -> always query even while driving (unplug+drive-away)."""
+    env = make_env(tmp_path)
+    seen = _charging_spy(env)
+    with env["db"]._lock:
+        env["db"]._conn.execute(
+            "INSERT INTO charge_state (vin, is_charging, start_soc, last_soc, updated_at)"
+            " VALUES (?, 1, 20.0, 50.0, 'x')",
+            (VIN_A,),
+        )
+    _seed_driving_snapshot(env["db"], VIN_A)
+
+    asyncio.run(env["poller"].poll_once())
+    assert seen[VIN_A] == [True], "active session must keep querying regardless of speed"
+
+
+def test_16_seagull_close_on_connect_state_zero(tmp_path):
+    """海鸥 quirk: after unplug the endpoint keeps reporting chargingState=15 (unknown).
+
+    The session must still close via the physical signal connectState==0 (gun removed),
+    otherwise it would stay open forever.
+    """
+    env = make_env(tmp_path)
+    seq = [
+        S(True, 35.0, odo=2000.0),
+        {"is_charging": None, "soc_pct": 80.0, "odometer_km": 2000.0,
+         "timestamp": "2026-01-01T00:04:00Z",
+         "raw_json": {"charging": {"connectState": 0}}},
+    ]
+    env["client"].scripts[VIN_A] = seq + [S(False, 80.0, odo=2000.0)] * 3
+    run_polls(env["poller"], len(seq))
+
+    pending = env["db"].list_pending(VIN_A)
+    assert len(pending) == 1, "session must close via connectState fallback"
+    row = pending[0]
+    assert row["start_soc"] == 35.0 and row["end_soc"] == 80.0
+
+
+def test_17_active_session_unknown_state_still_refreshes_last_soc(tmp_path):
+    """2026-12-26: 满电后云端报 unknown(15) 但枪仍插着。
+
+    会话必须保持开启，且 last_soc 持续跟随最新快照——否则看板徽章显示旧值
+    （99%）而卡片大字是 100%，两者矛盾。
+    """
+    env = make_env(tmp_path)
+    seq = [
+        S(True, 35.0, odo=2000.0),
+        {"is_charging": None, "soc_pct": 98.0, "odometer_km": 2000.0,
+         "timestamp": "2026-01-01T00:04:00Z",
+         "raw_json": {"charging": {}}},
+        {"is_charging": None, "soc_pct": 100.0, "odometer_km": 2000.0,
+         "timestamp": "2026-01-01T00:06:00Z",
+         "raw_json": {"charging": {}}},
+    ]
+    env["client"].scripts[VIN_A] = seq + [S(False, 100.0, odo=2000.0)] * 3
+    run_polls(env["poller"], len(seq))
+
+    st = env["db"].get_charge_state(VIN_A) or {}
+    assert bool(st.get("is_charging")), "session must stay open while gun connected"
+    assert st.get("last_soc") == 100.0, f"last_soc must track latest snapshot, got {st.get('last_soc')}"
+
+    run_polls(env["poller"], 1)  # explicit unplug (False) -> close
+    row = env["db"].list_pending(VIN_A)[0]
+    assert row["end_soc"] == 100.0
 
 
 def test_11_refuel_detection_sends_email_with_soc(tmp_path, monkeypatch):

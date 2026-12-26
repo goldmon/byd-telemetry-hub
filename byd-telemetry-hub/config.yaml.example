@@ -28,6 +28,8 @@ byd_cloud:
 
 poll:
   interval_minutes: 10   # 云端双车轮询周期
+  vehicle_list_refresh_hours: 24  # 账号级车辆列表刷新周期（失败不阻塞数据轮询）
+  gps_idle_minutes: 15      # GPS 事件驱动：停车时最多每 N 分钟取一次；行驶中每轮都取
 
 # 以 17 位 VIN（大写）为 Key，两台车完全隔离
 vehicles:

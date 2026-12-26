@@ -19,7 +19,9 @@ the mail channel carries all notification duties now.
 
 from __future__ import annotations
 
+import json
 import logging
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -44,31 +46,76 @@ class Poller:
         self._client = client
         self._db = db
         self._config = config
+        # 车辆列表（账号级、内容静态）缓存：启动时 + 每 N 小时才取一次；
+        # 失败不阻塞数据轮询，仅跳过本轮 VIN 校验。
+        self._last_vehicle_list_ok: datetime | None = None
+        # GPS 事件驱动门控：记录每辆车最近一次真正取到坐标的时刻
+        self._last_gps_fetch: dict[str, datetime] = {}
+        # 可观测性：单车连续失败计数（用于升级告警/恢复通知）
+        self._consec_errors: dict[str, int] = {}
+        self._list_consec_errors = 0
 
     # ------------------------------------------------------------------
     async def poll_once(self) -> dict[str, Any]:
         """One polling cycle for all configured vehicles. Never raises."""
+        t0 = time.monotonic()
         summary: dict[str, Any] = {}
-        try:
-            available = {v.vin.upper() for v in await self._client.list_vehicles()}
-        except Exception as exc:  # noqa: BLE001 - cloud down must not kill the loop
-            _LOGGER.error("BYD vehicle list fetch failed: %s", exc)
-            return {"error": str(exc)}
+        now = datetime.now(timezone.utc)
+
+        # 车辆列表只用于校验“VIN 是否属于该账号”：最多每 N 小时取一次；
+        # 失败（如 code=224 限流）时用配置里的 VIN 继续轮询——绝不阻塞数据采集。
+        available: set[str] | None = None
+        refresh_due = self._last_vehicle_list_ok is None or (
+            now - self._last_vehicle_list_ok
+        ) >= timedelta(hours=self._config.poll.vehicle_list_refresh_hours)
+        if refresh_due:
+            try:
+                available = {v.vin.upper() for v in await self._client.list_vehicles()}
+                self._last_vehicle_list_ok = now
+            except Exception as exc:  # noqa: BLE001 - cloud down must not kill the loop
+                self._list_consec_errors += 1
+                n = self._list_consec_errors
+                if n == 3 or n % 15 == 0:
+                    _LOGGER.warning(
+                        "BYD vehicle list fetch failed %d consecutive refreshes (%s) — continuing with configured VINs",
+                        n, str(exc).splitlines()[0][:80],
+                    )
+                else:
+                    _LOGGER.debug("vehicle list fetch failed: %s", exc)
+            else:
+                if self._list_consec_errors > 0:
+                    _LOGGER.info("vehicle list fetch recovered after %d failures", self._list_consec_errors)
+                self._list_consec_errors = 0
 
         for vin, vc in self._config.vehicles.items():
-            if vin.upper() not in available:
+            if available is not None and vin.upper() not in available:
                 _LOGGER.warning(
                     "vin=%s configured but NOT returned by the BYD account — skipped this cycle",
                     vin[-6:],
                 )
                 summary[vin] = {"status": "not_in_account"}
                 continue
+            want_gps = self._gps_due(vin, now)
+            want_charging = self._charging_due(vin)
             try:
-                snap = await self._client.fetch_snapshot(vin)
+                snap = await self._client.fetch_snapshot(
+                    vin, fetch_gps=want_gps, fetch_charging=want_charging
+                )
             except Exception as exc:  # noqa: BLE001 - one car failing must not block the other
-                _LOGGER.warning("snapshot fetch failed (vin=%s): %s", vin[-6:], exc)
+                self._consec_errors[vin] = self._consec_errors.get(vin, 0) + 1
+                n = self._consec_errors[vin]
+                if n == 3 or n % 15 == 0:
+                    _LOGGER.warning(
+                        "snapshot fetch failed for vin=%s: %d consecutive cycles (~%d min): %s",
+                        vin[-6:], n, n * max(1, self._config.poll.interval_minutes),
+                        str(exc).splitlines()[0][:80],
+                    )
+                else:
+                    _LOGGER.debug("snapshot fetch failed (vin=%s): %s", vin[-6:], exc)
                 summary[vin] = {"status": "error", "detail": str(exc)}
                 continue
+            if want_gps and snap.lat is not None:
+                self._last_gps_fetch[vin] = now
 
             self._db.insert_snapshot(
                 vin=vin,
@@ -84,13 +131,67 @@ class Poller:
             )
             await self._track_fuel(vin, snap)
             closed = await self._advance_state_machine(vin, snap)
+            if self._consec_errors.get(vin):
+                _LOGGER.info("vin=%s recovered after %d failed cycles", vin[-6:], self._consec_errors[vin])
+            self._consec_errors.pop(vin, None)
             summary[vin] = {
                 "status": "ok",
                 "soc_pct": snap.soc_pct,
                 "is_charging": snap.is_charging,
                 "charge_closed": closed is not None,
             }
+
+        # 每轮一行摘要：成功/失败都有迹可查，事后排查不用翻 DEBUG
+        parts = []
+        for vin in self._config.vehicles:
+            s = summary.get(vin, {})
+            soc = "?" if s.get("soc_pct") is None else f"{s['soc_pct']:.0f}%"
+            chg = {True: "充", False: "停", None: "?"}.get(s.get("is_charging"), "?")
+            parts.append(f"{self._config.vehicles[vin].name}={s.get('status', 'skip')}({soc},{chg})")
+        _LOGGER.info(
+            "poll cycle %s in %.1fs", ", ".join(parts), time.monotonic() - t0
+        )
         return summary
+
+    # ------------------------------------------------------------------
+    def _prev_speed(self, vin: str) -> float | None:
+        """上一轮快照里的车速（realtime.speed）；无数据/无效值返回 None。"""
+        row = self._db.latest_snapshot(vin) or {}
+        raw_json = row.get("raw_json")
+        if isinstance(raw_json, str):
+            try:
+                rt = json.loads(raw_json).get("realtime") or {}
+                s = rt.get("speed")
+                if s is not None and str(s) != "-999":
+                    return float(s)
+            except (ValueError, TypeError):  # pragma: no cover - defensive
+                pass
+        return None
+
+    def _gps_due(self, vin: str, now: datetime) -> bool:
+        """事件驱动 GPS 门控：上一轮在行驶（speed>0）则每轮都取；否则最多每 N 分钟一次。
+
+        代价：起步后的第一个点会晚一个周期出现，可接受。
+        """
+        last = self._last_gps_fetch.get(vin)
+        idle_s = self._config.poll.gps_idle_minutes * 60
+        if last is None or (now - last).total_seconds() >= idle_s:
+            return True
+        speed = self._prev_speed(vin)
+        return bool(speed is not None and speed > 0)
+
+    def _charging_due(self, vin: str) -> bool:
+        """充电端点门控（仅对 realtime 给不出充电状态的车生效，如海鸥）：
+
+        - 活跃充电会话中 → 每轮都查：拔枪后立刻开走也能在 2 分钟内检测到结束；
+        - 非充电且上一轮在行驶 → 跳过本轮：行驶中不可能插/拔枪，跳过后该字段为
+          unknown(None)，状态机不会误判。宋L 的充电状态从 realtime 免费获得，不受影响。
+        """
+        st = self._db.get_charge_state(vin) or {}
+        if bool(st.get("is_charging")):
+            return True
+        speed = self._prev_speed(vin)
+        return speed is None or speed <= 0
 
     # ------------------------------------------------------------------
     async def _advance_state_machine(self, vin: str, snap: CloudSnapshot) -> int | None:
@@ -103,6 +204,24 @@ class Poller:
         prev: bool | None = None if prev_raw is None else bool(prev_raw)
 
         cur = snap.is_charging  # True / False / None(unknown)
+        if cur is None and prev:
+            # 海鸥特例（2026-12-26 实测）：拔枪后 smart-charge 端点持续报
+            # chargingState=15 → unknown，会话将永远关不掉。物理兜底：
+            # connectState==0 = 充电枪已拔出——车不可能在无枪状态下活跃充电，
+            # 因此直接关闭会话（仅在已有活跃会话时生效，无误判风险）。
+            raw = snap.raw_json if isinstance(snap.raw_json, dict) else {}
+            chg = raw.get("charging")
+            if isinstance(chg, dict) and chg.get("connectState") == 0:
+                _LOGGER.info(
+                    "vin=%s active session but connectState=0 (gun removed) — closing",
+                    vin[-6:],
+                )
+                return await self._close_charge(vin, vc.battery_kwh, vc.charge_efficiency, st or {}, snap)
+            # 2026-12-26：满电后云端报 unknown(15) 但枪仍插着——会话保持期间
+            # last_soc 必须持续跟随最新快照，否则看板徽章会卡在旧值。
+            if snap.soc_pct is not None:
+                db.set_charge_state(vin, True, last_soc=snap.soc_pct)
+            return None  # 连枪状态都没有——继续等待
         if cur is None:
             return None  # asleep/unknown — never guess transitions
 

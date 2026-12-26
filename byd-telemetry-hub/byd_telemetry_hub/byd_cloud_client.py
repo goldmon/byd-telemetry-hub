@@ -106,7 +106,13 @@ class AbstractCloudClient(abc.ABC):
     async def list_vehicles(self) -> list[VehicleInfo]: ...
 
     @abc.abstractmethod
-    async def fetch_snapshot(self, vin: str) -> CloudSnapshot: ...
+    async def fetch_snapshot(
+        self,
+        vin: str,
+        *,
+        fetch_gps: bool = True,
+        fetch_charging: bool = True,
+    ) -> CloudSnapshot: ...
 
     async def fetch_charge_info(self, vin: str) -> dict[str, Any]:  # pragma: no cover - trivial default
         return {}
@@ -264,8 +270,24 @@ class PybydCloudClient(AbstractCloudClient):
         result = await self._call_with_reauth("LIST", _fetch)
         return result
 
-    async def fetch_snapshot(self, vin: str) -> CloudSnapshot:
-        """Fetch one normalized snapshot. Raises on hard failures (network/auth)."""
+    async def fetch_snapshot(
+        self,
+        vin: str,
+        *,
+        fetch_gps: bool = True,
+        fetch_charging: bool = True,
+    ) -> CloudSnapshot:
+        """Fetch one normalized snapshot. Raises on hard failures (network/auth).
+
+        ``fetch_gps=False`` skips the GPS call entirely (event-driven gating in
+        the poller — a parked car does not need fresh coordinates every cycle).
+
+        ``fetch_charging=False`` skips the smart-charge fallback endpoint when
+        realtime already answered the charging question. It only affects cars
+        whose realtime payload lacks a usable charging enum (e.g. 海鸥); in
+        degraded mode (no realtime at all) the call is NEVER skipped because it
+        is then the sole source of SOC.
+        """
         parts = self._import_pybyd()
 
         async def _do(client):
@@ -294,12 +316,15 @@ class PybydCloudClient(AbstractCloudClient):
 
             # --- GPS (best effort; BYD may refuse without privacy permission) ---
             lat = lon = None
-            try:
-                gps = await client.get_gps_info(vin)
-                lat, lon = getattr(gps, "latitude", None), getattr(gps, "longitude", None)
-                raw["gps"] = {"lat": lat, "lon": lon}
-            except Exception as exc:  # noqa: BLE001 - GPS is optional enrichment
-                _LOGGER.debug("GPS fetch failed (vin=%s): %s", vin[-6:], exc)
+            if not fetch_gps:
+                _LOGGER.debug("GPS skipped this cycle for vin=%s (idle gating)", vin[-6:])
+            else:
+                try:
+                    gps = await client.get_gps_info(vin)
+                    lat, lon = getattr(gps, "latitude", None), getattr(gps, "longitude", None)
+                    raw["gps"] = {"lat": lat, "lon": lon}
+                except Exception as exc:  # noqa: BLE001 - GPS is optional enrichment
+                    _LOGGER.debug("GPS fetch failed (vin=%s): %s", vin[-6:], exc)
 
             if rt is None:
                 # Degraded mode: no realtime data (asleep or owner-only endpoint).
@@ -337,7 +362,12 @@ class PybydCloudClient(AbstractCloudClient):
             except Exception:  # noqa: BLE001 - fall through to charging endpoint
                 pass
 
-            if is_charging is None:
+            if is_charging is None and not fetch_charging:
+                _LOGGER.debug(
+                    "Charging endpoint skipped this cycle for vin=%s (driving, idle state)",
+                    vin[-6:],
+                )
+            elif is_charging is None:
                 try:
                     cs = await car.update_charging()
                     raw["charging"] = getattr(cs, "raw", {}) or {}

@@ -57,6 +57,10 @@ BydAccount = BydCloudConfig
 @dataclass(frozen=True)
 class PollSettings:
     interval_minutes: int = 10
+    # 车辆列表（账号级、内容静态）刷新周期——失败不阻塞数据轮询，仅跳过 VIN 校验
+    vehicle_list_refresh_hours: int = 24
+    # GPS 事件驱动：车停着时最多每 N 分钟取一次；上一轮 speed>0 则每轮都取
+    gps_idle_minutes: int = 15
 
 
 @dataclass(frozen=True)
@@ -204,6 +208,13 @@ def load_config(path: str | Path) -> AppConfig:
         raise ConfigError("poll.interval_minutes must be an integer") from None
     if not (1 <= interval <= 1440):
         raise ConfigError("poll.interval_minutes out of range (minutes)")
+    try:
+        list_hours = int(poll_raw.get("vehicle_list_refresh_hours", 24))
+        gps_idle_min = int(poll_raw.get("gps_idle_minutes", 15))
+    except (TypeError, ValueError):
+        raise ConfigError("poll.vehicle_list_refresh_hours / gps_idle_minutes must be integers") from None
+    if not (1 <= list_hours <= 720) or not (1 <= gps_idle_min <= 1440):
+        raise ConfigError("poll refresh settings out of range")
 
     api_raw = raw.get("api", {}) or {}
     token = str(api_raw.get("token") or "").strip()
@@ -252,7 +263,11 @@ def load_config(path: str | Path) -> AppConfig:
         api=ApiSettings(token=token),
         server=ServerSettings(host=str(srv.get("host") or "0.0.0.0"), port=port),
         byd_cloud=byd,
-        poll=PollSettings(interval_minutes=interval),
+        poll=PollSettings(
+            interval_minutes=interval,
+            vehicle_list_refresh_hours=list_hours,
+            gps_idle_minutes=gps_idle_min,
+        ),
         vehicles=vehicles,
         email=email,
         storage=storage,

@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BYD 遥测看板</title>
+<style>
+:root { --bg:#0f1420; --card:#1a2233; --line:#2a3550; --txt:#dce3f0; --dim:#8b96ad; --acc:#4da3ff; --ok:#3ddc84; --warn:#ffb454; }
+* { box-sizing:border-box; margin:0; padding:0; }
+body { background:var(--bg); color:var(--txt); font:14px/1.5 "Segoe UI","Microsoft YaHei",sans-serif; padding:16px; max-width:1280px; margin:0 auto; }
+h1 { font-size:20px; margin-bottom:4px; }
+.sub { color:var(--dim); font-size:12px; margin-bottom:16px; }
+.grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(340px,1fr)); gap:14px; margin-bottom:18px; }
+.card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:14px 16px; }
+.car-head { display:flex; justify-content:space-between; align-items:center; margin-bottom:10px; }
+.car-name { font-size:16px; font-weight:600; }
+.badge { font-size:12px; padding:2px 10px; border-radius:10px; background:#243050; color:var(--dim); white-space:nowrap; }
+.badge.chg { background:#173a26; color:var(--ok); }
+.metrics { display:flex; gap:18px; flex-wrap:wrap; margin-bottom:8px; }
+.metric .v { font-size:24px; font-weight:700; }
+.metric .k { font-size:11px; color:var(--dim); }
+.session { font-size:12px; color:var(--warn); background:#2a2313; border-radius:6px; padding:6px 8px; margin-top:6px; display:none; }
+h2 { font-size:18px; margin:18px 0 8px; color:var(--acc); }
+table { width:100%; border-collapse:collapse; background:var(--card); border-radius:8px; overflow:hidden; font-size:15px; }
+th,td { padding:7px 10px; text-align:left; border-bottom:1px solid var(--line); vertical-align:top; }
+th { color:var(--dim); font-weight:600; background:#141b2c; position:sticky; top:0; }
+tr:last-child td { border-bottom:none; }
+.grp td { background:#141b2c; color:var(--acc); font-weight:700; font-size:14px; letter-spacing:.5px; }
+.key { color:var(--dim); font-family:Consolas,monospace; font-size:14px; white-space:nowrap; }
+.note { color:var(--dim); font-size:13px; }
+.val { font-weight:600; white-space:nowrap; }
+.spark-wrap { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:10px 14px; margin-bottom:10px; }
+.spark-title { font-size:12px; color:var(--dim); margin-bottom:4px; display:flex; justify-content:space-between; }
+.spark-wrap .axis { display:flex; justify-content:space-between; font-size:16px; color:#b7c2da; padding:3px 4px; }
+.empty { color:var(--dim); padding:10px 4px; font-size:13px; }
+.err { background:#3a1720; border:1px solid #6b2535; color:#ff8fa3; padding:10px 14px; border-radius:8px; margin-bottom:14px; display:none; }
+</style>
+</head>
+<body>
+<h1>BYD 遥测看板 <span style="font-size:12px;color:var(--dim)">byd-telemetry-hub @ Raspberry Pi</span></h1>
+<div class="sub" id="updated">加载中…（每60秒自动刷新）</div>
+<div class="err" id="err"></div>
+
+<h2>最新状态</h2>
+<div class="grid" id="cards"><div class="empty">等待数据…</div></div>
+
+<h2>统计</h2>
+<div id="stats"><div class="empty">等待数据…</div></div>
+
+<h2>全字段明细（realtime 118 字段 + 中文备注）</h2>
+<div id="fields"><div class="empty">等待数据…</div></div>
+
+<script>
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+function fmtTs(ts){ if(!ts) return "—"; const d=new Date(ts.endsWith("Z")? ts : ts+"Z"); return isNaN(d)? ts : d.toLocaleString("zh-CN",{hour12:false}); }
+function rel(ts){ if(!ts) return ""; const s=(Date.now()-new Date(ts+"Z"))/1000; if(s<90) return Math.round(s)+"秒前"; if(s<5400) return (s/60|0)+"分钟前"; if(s<172800) return (s/3600|0)+"小时前"; return fmtTs(ts); }
+// 文字用 HTML（老内核 webview 对 SVG viewBox 缩放支持差，SVG 内文字会缩成几像素）；
+// SVG 只负责画线，preserveAspectRatio=none 拉伸填充即可。
+function spark(id, pts, color){ // pts: [[ts,val],...]
+  const el = document.getElementById(id); if(!el || !pts.length) { if(el) el.innerHTML=""; return; }
+  let vals = pts.map(p=>p[1]).filter(v=>v!=null);
+  if(!vals.length){ el.innerHTML=""; return; }
+  let mn=Math.min(...vals), mx=Math.max(...vals); if(mx-mn<1e-6) mx=mn+1;
+  const W=560,H=180,P=6;
+  const x=i=>P+i*(W-2*P)/Math.max(1,pts.length-1), y=v=>H-P-(v-mn)*(H-2*P)/(mx-mn);
+  let d=""; pts.forEach((p,i)=>{ if(p[1]==null) return; d += (d?" L":"M")+x(i).toFixed(1)+","+y(p[1]).toFixed(1); });
+  el.innerHTML = `
+    <div class="axis"><span>min ${mn.toFixed(1)}</span><span>max ${mx.toFixed(1)}</span></div>
+    <svg viewBox="0 0 ${W} ${H}" width="100%" height="${H}" preserveAspectRatio="none">
+      <path d="${d}" fill="none" stroke="${color}" stroke-width="2"/>
+    </svg>
+    <div class="axis"><span>${esc(pts[0][0].slice(5,16))}</span><span>${esc(pts[pts.length-1][0].slice(5,16))}（最新）</span></div>`;
+}
+
+// 兼容旧内核/内嵌 webview：fetch 不可用或 Response 不完整时回退 XHR
+async function getJSON(url){
+  try {
+    const r = await fetch(url);
+    if (r && typeof r.json === "function") return await r.json();
+  } catch(e) { /* fall through to XHR */ }
+  return new Promise((res, rej) => {
+    const x = new XMLHttpRequest();
+    x.open("GET", url, true);
+    x.onload = () => { try { res(JSON.parse(x.responseText)); } catch(e2){ rej(new Error(url+" 返回非JSON: "+x.status)); } };
+    x.onerror = () => rej(new Error(url+" 网络错误"));
+    x.ontimeout = () => rej(new Error(url+" 超时"));
+    x.timeout = 15000;
+    x.send();
+  });
+}
+
+async function load(){
+  try {
+    const [lat, st] = await Promise.all([getJSON("/api/v1/latest"), getJSON("/api/v1/stats")]);
+    $("#err").style.display="none";
+    $("#updated").textContent = "更新于 "+new Date().toLocaleTimeString("zh-CN",{hour12:false})+"（每60秒自动刷新）";
+
+    // ---- 车辆卡片 ----
+    let cards="";
+    for(const [vin,v] of Object.entries(lat)){
+      const chg = v.is_charging===true;
+      const fuelTxt = (v.fuel_pct==null) ? "—" : v.fuel_pct+"%";
+      cards += `<div class="card">
+        <div class="car-head"><span class="car-name">${esc(v.name)}</span>
+          <span class="badge ${chg?"chg":""}">${chg?"⚡ 充电中":(v.is_charging===false?"未充电":"状态未知")}</span></div>
+        <div class="metrics">
+          <div class="metric"><div class="v" style="color:var(--acc)">${v.soc_pct==null?"—":v.soc_pct+"%"}</div><div class="k">电量 SOC</div></div>
+          <div class="metric"><div class="v">${fuelTxt}</div><div class="k">油量 (DM-i)</div></div>
+          <div class="metric"><div class="v">${v.odometer_km==null?"—":Math.round(v.odometer_km)}</div><div class="k">总里程 km</div></div>
+          <div class="metric"><div class="v">${v.speed_kmh==null?"—":v.speed_kmh}</div><div class="k">车速 km/h</div></div>
+        </div>
+        <div style="font-size:12px;color:var(--dim)">快照 ${esc(fmtTs(v.timestamp))}（${rel((v.timestamp||"").replace(/\.\d+Z$/,""))}）· 坐标 ${v.lat==null?"—":(v.lat.toFixed(5)+", "+(v.lon||0).toFixed(5))}</div>
+        <div class="session" id="sess-${vin}"></div>
+      </div>`;
+    }
+    $("#cards").innerHTML = cards || '<div class="empty">无数据</div>';
+
+    // ---- 统计区块 ----
+    let statsHtml="";
+    for(const [vin,v] of Object.entries(st)){
+      const s=v.snapshots||{};
+      statsHtml += `<h3 style="font-size:18px;margin:14px 0 6px">${esc(v.name)} <span class="note">（${s.count??0} 条快照 · ${esc(s.first_ts?fmtTs(s.first_ts):"—")} ~ ${esc(s.last_ts?rel(s.last_ts):"—")}）</span></h3>`;
+      statsHtml += `<div class="spark-wrap"><div class="spark-title"><span>SOC 趋势（最近24h，每2分钟一点）</span><span>当前 ${lat[vin]?.soc_pct??v.soc_trend_24h.at(-1)?.at(1) ?? "—"}%</span></div><div class="spark-box" id="sp-${vin}"></div></div>`;
+      if(v.fuel_trend?.length){ statsHtml += `<div class="spark-wrap"><div class="spark-title"><span>油量趋势（DM-i）</span><span>${v.fuel_trend.at(-1)?.at(1) ?? "—"}%</span></div><div class="spark-box" id="sf-${vin}"></div></div>`; }
+      if(v.refuels?.length){
+        statsHtml += `<table><tr><th>加油检测时间</th><th>油位变化</th></tr>${v.refuels.map(r=>`<tr><td>${esc(fmtTs(r.ts))}</td><td class="val" style="color:var(--ok)">${r.from_pct}% → ${r.to_pct}%（+${r.to_pct-r.from_pct}pp）</td></tr>`).join("")}</table>`;
+      }
+      if(v.charges_recent?.length){
+        statsHtml += `<div class="note" style="margin:8px 0 4px">充电账本（最近 ${v.charges_recent.length} / 共 ${v.charges_total} 笔）</div>
+          <table><tr><th>开始</th><th>结束</th><th>SOC</th><th>估算墙侧kWh</th><th>里程km</th><th>来源</th></tr>
+          ${v.charges_recent.map(c=>`<tr><td>${esc(fmtTs(c.start_time))}</td><td>${esc(fmtTs(c.end_time))}</td>
+            <td class="val">${c.start_soc??"—"}% → ${c.end_soc??"—"}%</td>
+            <td>${c.wall_charged_kwh==null?"—":c.wall_charged_kwh+"（净 "+(c.bms_charged_kwh? c.bms_charged_kwh:"—")+"）"}</td>
+            <td>${c.odometer_km==null?"—":Math.round(c.odometer_km)}</td><td class="note">${esc(c.source_type)}</td></tr>`).join("")}</table>`;
+      } else statsHtml += `<div class="empty">暂无充电账本记录</div>`;
+    }
+    $("#stats").innerHTML = statsHtml || '<div class="empty">无数据</div>';
+
+    // ---- 全字段明细 ----
+    let fhtml="", curGroup=null, any=false;
+    for(const [vin,v] of Object.entries(lat)){
+      if(!v.fields?.length) continue; any=true;
+      fhtml += `<h3 style="font-size:18px;margin:14px 0 6px">${esc(v.name)} <span class="note">（${v.fields.length} 字段）</span></h3><table>`;
+      for(const f of v.fields){
+        if(f.group!==curGroup){ fhtml += `<tr class="grp"><td colspan="4">${esc(f.group)}</td></tr>`; curGroup=f.group; }
+        const val = (f.value==null||f.value==="") ? '<span class="note">—</span>' : esc(typeof f.value==="number"? f.value : String(f.value));
+        fhtml += `<tr><td>${esc(f.name_zh)}</td><td class="key">${esc(f.key)}</td><td class="val">${val}</td><td class="note">${esc(f.note)}</td></tr>`;
+      }
+      fhtml += "</table>"; curGroup=null; // 下一辆车重新分组头
+    }
+    $("#fields").innerHTML = any? fhtml : '<div class="empty">无数据</div>';
+
+    // ---- sparklines & session boxes（DOM 就绪后）----
+    for(const [vin,v] of Object.entries(st)){
+      spark("sp-"+vin, v.soc_trend_24h||[], "#4da3ff");
+      if(v.fuel_trend?.length) spark("sf-"+vin, v.fuel_trend, "#3ddc84");
+    }
+    for(const [vin,v] of Object.entries(lat)){
+      const el=document.getElementById("sess-"+vin);
+      if(el && v.charging_session){
+        const s=v.charging_session;
+        el.style.display="block";
+        el.innerHTML = `⚡ 会话：${esc(fmtTs(s.start_time))} 起 · ${s.start_soc??"—"}% → 当前 ${s.last_soc??v.soc_pct??"—"}%` + (s.power_kw? ` · ${s.power_kw}kW`:"");
+      }
+    }
+  } catch(e){
+    $("#err").style.display="block";
+    $("#err").textContent = "加载失败："+e.message+"（Pi 服务是否在线？）";
+  }
+}
+load(); setInterval(load, 60000);
+</script>
+</body>
+</html>
