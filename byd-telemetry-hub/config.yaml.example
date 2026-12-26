@@ -36,12 +36,12 @@ vehicles:
   "AAA00000000000001":   # ← 替换为第一台车的真实 VIN
     name: "宋L"
     battery_kwh: 26.6          # 电池包额定容量 kWh（云端按 SOC 差值估算度数用）；留空则不估算，等车机校准
-    charge_efficiency: 0.90    # BMS净充 → 电表计费 折算系数 (0,1]
+    charge_efficiency: 0.85    # 电池度/墙侧度 实测≈0.85（2026-12-26 用户实测；wall=ΔSOC×容量÷此值）
     # fuel_tank_l: 60         # 油箱容量（升，标称值），仅 PHEV：加油邮件里按此估算加注升数；油量本身以云端 API 为准；BEV 不需要
   "CCC00000000000003":   # ← 替换为第二台车的真实 VIN
     name: "海鸥智驾版"
     battery_kwh: 30.08
-    charge_efficiency: 0.90
+    charge_efficiency: 0.85
 
 
 # 充电结束邮件报告（可选）：每次充电结束后发送完整会话信息到邮箱
