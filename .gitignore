@@ -1,0 +1,35 @@
+# ============================================================
+# 根级 .gitignore（monorepo：树莓派端 + 车机端）
+# 注意：gitignore 不支持行内注释，说明一律单独成行
+# ============================================================
+
+# --- 敏感 / 法律风险文件：只留本地，永不入库 ---
+# PLAN.md：工作文档，含真实 VIN/账号信息
+PLAN.md
+# WBSK 表及同源文件——BYD DMCA 对象，公开仓库禁止提交（即使加密）
+wbsk_tables.json
+found_wbsk_tables.js
+found_scripts_generate_wbsk_tables.js
+# hass-byd-vehicle：本地参考克隆，不入库
+hass-byd-vehicle/
+
+# --- Python（两端通用）---
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
+# 真实凭据（任意层级）；模板 config.yaml.example 正常提交
+config.yaml
+byd_telemetry.db
+gpx_exports/
+*.log
+
+# --- Android / 车机 App（car-app，后续开发时生效）---
+.gradle/
+build/
+local.properties
+.idea/
+*.apk
+*.xapk
+.cxx/

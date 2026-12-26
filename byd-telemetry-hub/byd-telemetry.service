@@ -1,0 +1,19 @@
+[Unit]
+Description=BYD Telemetry Hub (双车数据汇聚 + 小熊油耗记账中心)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pi
+Group=pi
+WorkingDirectory=/home/pi/byd-telemetry-hub
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/pi/byd-telemetry-hub/venv/bin/python /home/pi/byd-telemetry-hub/run_server.py
+Restart=always
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

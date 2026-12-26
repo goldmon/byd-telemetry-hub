@@ -1,0 +1,31 @@
+# 中国大陆区依赖集（Risk A4）
+#
+# 与 requirements.txt 的唯一区别：pybyd 换成带国内协议支持的分支版本。
+# pybyd 0.0.98（PyPI 正式版）只支持海外协议（Bangcle 加密 + /app/account/login），
+# 无法登录国内网关；CN 协议支持目前仅存在于未合并的 PR #28 分支：
+#   https://github.com/jkaberg/pyBYD/pull/28 (head: alex-pokydin:cn-stack)
+# 这里用固定 commit SHA 安装，保证可复现。上游若发布正式版（>=0.1），改回 PyPI 即可。
+#
+# ⚠️ 重要前提（2026-07 实测）：CN 分支代码还需要一个数据文件
+#    src/pybyd/data/wbsk_tables.json （WBSK 静态查找表，base64 JSON）。
+#   - 该文件被作者 .gitignore（data/），未随仓库发布；
+#   - 其原始来源 Niek/BYD-re 已于 2026-05-22 被比亚迪 DMCA 下架
+#     （github.com/github/dmca/blob/master/2026/05/2026-05-22-byd-auto-app.md），
+#     公开渠道目前拿不到此文件；登录会报 "wbsk_tables.json not found"。
+#   - 若你通过自己的途径获得了该文件，放入：
+#       venv/lib/python3.13/site-packages/pybyd/data/wbsk_tables.json
+#     即可（目录不存在则先 mkdir -p），无需改任何代码。
+#
+# 用法（树莓派）：
+#   cd ~/byd-telemetry-hub && ./venv/bin/pip install -r requirements-cn.txt
+# 回滚到海外版：
+#   ./venv/bin/pip install pybyd==0.0.98
+
+fastapi>=0.115
+uvicorn[standard]>=0.30
+apscheduler>=3.10,<4
+httpx>=0.27
+pyyaml>=6.0
+gpxpy>=1.5
+git+https://github.com/alex-pokydin/pyBYD.git@2db0356c92735ce51841c0b9ceaec09ba1219129
+pytest>=8.0
