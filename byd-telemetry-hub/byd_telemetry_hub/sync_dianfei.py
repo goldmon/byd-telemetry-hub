@@ -110,6 +110,7 @@ def sync_measured(
             log["id"],
             measured_wall_kwh=round(float(usage), 2),
             measured_cost_yuan=round(float(cost), 2) if cost is not None else None,
+            charger_type="home",  # 国网电表量的就是家充桩 → 自动标家用
         )
         result["updated"] += 1
         _LOGGER.info(

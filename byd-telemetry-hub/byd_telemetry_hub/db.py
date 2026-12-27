@@ -157,6 +157,9 @@ class Database:
                 self._conn.execute(f"ALTER TABLE charge_logs ADD COLUMN {col} REAL")
         if "notes" not in cols("charge_logs"):
             self._conn.execute("ALTER TABLE charge_logs ADD COLUMN notes TEXT")
+        # 充电类型：home=家用充电桩 / dc=直流公共桩（两档；用户从未用过公共交流）
+        if "charger_type" not in cols("charge_logs"):
+            self._conn.execute("ALTER TABLE charge_logs ADD COLUMN charger_type TEXT")
         # 行程账本：标记来源（CAR_UPLOAD 车机上报 / CLOUD_ONLY 云端推断）
         if "source_type" not in cols("car_trips"):
             self._conn.execute("ALTER TABLE car_trips ADD COLUMN source_type TEXT DEFAULT 'CAR_UPLOAD'")
@@ -409,12 +412,18 @@ class Database:
         log_id: int,
         measured_wall_kwh: float | None,
         measured_cost_yuan: float | None,
+        charger_type: str | None = None,
     ) -> None:
-        """Write measured (grid-metered) values; never touches estimates."""
+        """Write measured (grid-metered) values; never touches estimates.
+
+        ``charger_type`` ('home'/'dc')：传入则同时标注充电类型；None 保持原值
+        （COALESCE），避免只更新实测值时把类型洗掉。
+        """
         with self._lock:
             self._conn.execute(
-                "UPDATE charge_logs SET measured_wall_kwh=?, measured_cost_yuan=? WHERE id=?",
-                (measured_wall_kwh, measured_cost_yuan, log_id),
+                "UPDATE charge_logs SET measured_wall_kwh=?, measured_cost_yuan=?, "
+                "charger_type=COALESCE(?, charger_type) WHERE id=?",
+                (measured_wall_kwh, measured_cost_yuan, charger_type, log_id),
             )
             self._conn.commit()
 

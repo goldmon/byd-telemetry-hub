@@ -60,6 +60,17 @@ class ChargeSyncIn(BaseModel):
     timestamp: Optional[str] = None
 
 
+class MeasuredIn(BaseModel):
+    """Web 录入实测充电值（看板表单 → 编辑已有充电记录）。
+
+    两档 charger_type：home=家用充电桩 / dc=直流公共桩（用户从未用过公共交流）。
+    measured_wall_kwh=墙侧实测度数，measured_cost_yuan=实测金额（可选）。
+    """
+    measured_wall_kwh: float
+    measured_cost_yuan: Optional[float] = None
+    charger_type: str
+
+
 def _downsample(pts: list[list], max_points: int = 1500) -> list[list]:
     """等间隔降采样（保留首尾），避免大数据量下 SVG path 过大。"""
     if len(pts) <= max_points:
@@ -153,6 +164,45 @@ def create_app(config: AppConfig, db: Database) -> FastAPI:
         vin = _require_vin(vin)
         rows = db.list_recent(vin)
         return {"vin": vin, "count": len(rows), "charges": rows}
+
+    @app.post("/api/v1/charges/{log_id}/measured")
+    async def set_measured(log_id: int, payload: MeasuredIn) -> dict[str, Any]:
+        """Web 录入实测充电值（编辑已有记录；看板表单用，局域网信任模型无 token）。
+
+        校验：measured>0；charger_type ∈ {home,dc}；有效率（电池侧÷实测）物理
+        不可能（>1.05 或 <0.5）拒绝；偏离档位常见范围返回 warning（不拦截，SOC
+        读数有噪声）。与看板 latest/stats 同源信任——如需公网暴露请自行加鉴权。
+        """
+        log = db.get_charge(log_id)
+        if not log:
+            raise HTTPException(status_code=404, detail="charge log not found")
+        ctype = (payload.charger_type or "").strip().lower()
+        if ctype not in ("home", "dc"):
+            raise HTTPException(status_code=422, detail="charger_type 必须是 home 或 dc")
+        if payload.measured_wall_kwh is None or payload.measured_wall_kwh <= 0:
+            raise HTTPException(status_code=422, detail="measured_wall_kwh 必须大于 0")
+
+        # 有效率校验：电池存入度 = ΔSOC% × 容量；eff = 电池侧 ÷ 实测墙侧
+        warning = None
+        vc = config.vehicles.get(log["vin"])
+        battery = getattr(vc, "battery_kwh", None) if vc else None
+        s_soc, e_soc = log.get("start_soc"), log.get("end_soc")
+        if battery and s_soc is not None and e_soc is not None:
+            batt_stored = (e_soc - s_soc) / 100.0 * battery
+            if batt_stored > 0:
+                eff = batt_stored / payload.measured_wall_kwh
+                if eff > 1.05 or eff < 0.5:
+                    raise HTTPException(status_code=422, detail=(
+                        f"有效率 {eff:.2f} 物理不可能（电池侧 {batt_stored:.1f} kWh ÷ 实测 "
+                        f"{payload.measured_wall_kwh} kWh），请核对实测度数"))
+                lo, hi = (0.75, 0.95) if ctype == "home" else (0.85, 1.02)
+                if not (lo <= eff <= hi):
+                    tier = "家充" if ctype == "home" else "直流"
+                    warning = (f"有效率 {eff:.2f} 偏离{tier}常见范围 {lo}~{hi}"
+                               f"（SOC 读数有噪声），请核对；如无误仍可保存")
+        db.update_measured(log_id, payload.measured_wall_kwh,
+                           payload.measured_cost_yuan, charger_type=ctype)
+        return {"ok": True, "warning": warning}
 
     # ------------------------------------------------------------------
     # 网页看板（局域网只读工具，无 token；如需公网暴露请自行加鉴权）
