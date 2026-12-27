@@ -29,7 +29,6 @@ from typing import Any
 from .byd_cloud_client import AbstractCloudClient, CloudSnapshot
 from .config import AppConfig
 from .db import _KEEP, Database
-from .tariff import session_cost
 from .email_report import (
     build_charge_report_email,
     build_refuel_email,
@@ -300,18 +299,11 @@ class Poller:
                 if battery_kwh is not None
                 else None
             )
-            # --- 电费估算（山东五段式分时电价，见 tariff.py / docs/tariff_shandong.md）---
+            # --- 电费估算已停用（2026-12-27 用户决定）---
+            # 充电功率非恒定：冬天先电池加热、后期涓流（宋L峰值6.4kW/海鸥6.5kW），
+            # 按分钟平均分摊的估算不准。成本以用户实测值为准（measured_cost_yuan）。
+            # tariff.py 保留，供以后校准后恢复。
             cost_yuan: float | None = None
-            if wall is not None and st.get("start_time"):
-                try:
-                    s_utc = datetime.strptime(st["start_time"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
-                    e_utc = datetime.strptime(snap.timestamp, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
-                    cost_yuan, _splits = session_cost(
-                        s_utc + timedelta(hours=8),  # 电价时段按北京时间
-                        e_utc + timedelta(hours=8), wall,
-                    )
-                except ValueError:
-                    pass  # 时间格式异常时跳过计费，不影响关账
             charge_id = str(uuid.uuid4())
             log_id = db.create_charge_log(
                 charge_id=charge_id,

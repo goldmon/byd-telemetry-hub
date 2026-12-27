@@ -567,9 +567,8 @@ def test_18_shandong_tariff_cost_on_close(tmp_path):
     top = max(splits, key=lambda s: s.minutes)
     assert top.band == "deep_valley" and top.minutes == 180
 
-    # --- 关账链路：cost_yuan 写入 charge_logs ---
+    # --- 关账链路：cost_yuan 不再自动计算（2026-12-27 起停用，成本以实测为准）---
     env = make_env(tmp_path)
-    # 注意：时间戳必须递增（start<end），否则 session_cost 视为零时长返回 None
     seq = [
         S(True, 35.0, odo=2000.0, ts="2026-01-01T00:00:00Z"),
         {"is_charging": None, "soc_pct": 80.0, "odometer_km": 2000.0,
@@ -579,7 +578,7 @@ def test_18_shandong_tariff_cost_on_close(tmp_path):
     run_polls(env["poller"], len(seq) + 1)
     row = env["db"].list_pending(VIN_A)[0]
     assert row["wall_charged_kwh"] is not None
-    assert row["cost_yuan"] is not None and row["cost_yuan"] > 0, "close must compute tariff cost"
+    assert row["cost_yuan"] is None, "tariff cost estimation disabled since 2026-12-27"
 
 
 def test_17_active_session_unknown_state_still_refreshes_last_soc(tmp_path):

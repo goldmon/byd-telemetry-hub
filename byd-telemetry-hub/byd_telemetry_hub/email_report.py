@@ -17,7 +17,6 @@ from email.utils import formataddr
 from typing import Any
 
 from .config import EmailSettings
-from .tariff import format_splits, session_cost
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -61,10 +60,9 @@ def build_charge_report_email(
     wall = rec.get("wall_charged_kwh")
 
     soc_txt = f"{s_soc:.0f}% → {e_soc:.0f}%" if (s_soc is not None and e_soc is not None) else "—"
-    cost = rec.get("cost_yuan")
     subject = f"[BYD充电账本] {vehicle_name} {soc_txt}" + (
         f" · 约{wall:.1f}度" if wall is not None else ""
-    ) + (f" · 约{cost:.1f}元" if cost is not None else "")
+    )
 
     lines: list[str] = [
         f"车辆：{vehicle_name}",
@@ -91,15 +89,8 @@ def build_charge_report_email(
     bms = rec.get("bms_charged_kwh")
     if bms is not None:
         est_parts.append(f"BMS 实测电池度数：{bms:.2f} kWh")
-    # --- 电费估算（山东五段式分时电价；明细按会话在各价段的分钟占比分摊）---
-    if cost is not None and wall is not None and rec.get("start_time") and rec.get("end_time"):
-        try:
-            s = datetime.strptime(rec["start_time"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc) + timedelta(hours=8)
-            e = datetime.strptime(rec["end_time"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc) + timedelta(hours=8)
-            _c, splits = session_cost(s, e, wall)
-            est_parts.append(f"本次电费估算：约 {cost:.2f} 元（山东分时电价；{format_splits(splits)}）")
-        except (ValueError, KeyError):
-            est_parts.append(f"本次电费估算：约 {cost:.2f} 元（山东分时电价）")
+    # 电费估算已停用（2026-12-27 用户决定）：功率曲线受电池加热/涓流影响，
+    # 估算不准；成本以实测为准（看板显示 measured_cost_yuan）。
     lines.extend(est_parts or ["估算充入电量：—"])
 
     # --- per-poll detail during the session (all info from start to end) ---
