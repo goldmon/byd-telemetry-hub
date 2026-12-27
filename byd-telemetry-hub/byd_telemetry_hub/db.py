@@ -155,6 +155,8 @@ class Database:
                     "measured_wall_kwh", "measured_cost_yuan"):
             if col not in cols("charge_logs"):
                 self._conn.execute(f"ALTER TABLE charge_logs ADD COLUMN {col} REAL")
+        if "notes" not in cols("charge_logs"):
+            self._conn.execute("ALTER TABLE charge_logs ADD COLUMN notes TEXT")
         # 行程账本：标记来源（CAR_UPLOAD 车机上报 / CLOUD_ONLY 云端推断）
         if "source_type" not in cols("car_trips"):
             self._conn.execute("ALTER TABLE car_trips ADD COLUMN source_type TEXT DEFAULT 'CAR_UPLOAD'")

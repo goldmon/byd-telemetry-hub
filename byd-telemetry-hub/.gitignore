@@ -6,3 +6,6 @@ config.yaml
 byd_telemetry.db
 gpx_exports/
 *.log
+
+# 小熊油耗导出（个人充电历史，不入库）
+*.xlsx
