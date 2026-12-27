@@ -131,7 +131,8 @@ async function load(){
           <table><tr><th>开始</th><th>结束</th><th>SOC</th><th>估算墙侧kWh</th><th>成本(元)</th><th>充电时里程km</th></tr>
           ${v.charges_recent.map(c=>`<tr><td>${esc(fmtTs(c.start_time))}</td><td>${esc(fmtTs(c.end_time))}</td>
             <td class="val">${c.start_soc??"—"}% → ${c.end_soc??"—"}%</td>
-            <td class="val">${c.wall_charged_kwh!=null?`${c.wall_charged_kwh.toFixed(2)}${c.bms_charged_kwh?`（净 ${c.bms_charged_kwh}）`:""}`:"—"} ${c.cost_yuan!=null?`<span style="color:var(--ok)">≈${c.cost_yuan.toFixed(2)}元</span>`:""}</td>
+            <td class="val">${c.wall_charged_kwh!=null?c.wall_charged_kwh.toFixed(2):"—"}${c.bms_charged_kwh?`（净 ${c.bms_charged_kwh}）`:""}</td>
+            <td class="val" style="color:var(--ok)">${c.cost_yuan!=null?`≈${c.cost_yuan.toFixed(2)}`:"—"}</td>
             <td>${c.odometer_km==null?"—":Math.round(c.odometer_km)}</td></tr>`).join("")}</table>`;
       } else statsHtml += `<div class="empty">暂无充电账本记录</div>`;
 
