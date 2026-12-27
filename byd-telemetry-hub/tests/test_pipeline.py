@@ -92,6 +92,13 @@ class FakeCloudClient(AbstractCloudClient):
             d = dict(seq[0])
         else:
             d = S(False, 50.0, odo=1.0)
+        # model reality: speed is only available via the realtime endpoint
+        # (poller._prev_speed reads it from raw_json.realtime.speed)
+        raw = dict(d.get("raw_json") or {})
+        rt = dict(raw.get("realtime") or {})
+        rt["speed"] = d.get("speed", -999)
+        raw["realtime"] = rt
+        d["raw_json"] = raw
         return CloudSnapshot(
             vin=vin,
             timestamp=d.get("timestamp", "2026-01-01T00:00:00Z"),
@@ -102,8 +109,8 @@ class FakeCloudClient(AbstractCloudClient):
             fuel_pct=d.get("fuel_pct"),
             is_charging=d.get("is_charging"),
             # model reality: coordinates only exist when the GPS call was made
-            lat=36.5 if fetch_gps else None,
-            lon=119.0 if fetch_gps else None,
+            lat=d.get("lat", 36.5) if fetch_gps else None,
+            lon=d.get("lon", 119.0) if fetch_gps else None,
             raw_json=d.get("raw_json"),
         )
 
@@ -636,3 +643,76 @@ def test_11_refuel_detection_sends_email_with_soc(tmp_path, monkeypatch):
     env["client"].scripts[VIN_A] = [S(False, 61.0, odo=9520.0, fuel=84.0)]
     run_polls(env["poller"], 1)
     assert len(sent) == 0
+
+
+def test_18_cloud_trip_detection(tmp_path):
+    """云端行程检测：里程跳变开行程 → 停车20分钟收尾入库 → 幂等去重。"""
+    from datetime import datetime, timedelta, timezone
+    from byd_telemetry_hub.poller import TRIP_IDLE_CLOSE_MIN
+
+    env = make_env(tmp_path)
+    db, poller = env["db"], env["poller"]
+
+    def snap(odo, soc, ts, lat=None, lon=None, chg=None, speed=None):
+        d = S(chg, soc, odo=odo, ts=ts)
+        if lat is not None:
+            d["lat"], d["lon"] = lat, lon
+        if speed is not None:
+            d["speed"] = speed  # 模拟真实：行驶中每轮都取 GPS
+        return d
+
+    # 基线：停驶中，里程 1000
+    env["client"].scripts[VIN_A] = [snap(1000.0, 90.0, "2026-01-01T00:00:00Z")]
+    run_polls(poller, 1)
+    assert db.count_trips(VIN_A) == 0
+
+    # 起步：里程 1000 → 1002（>=1km 抖动阈值）；speed>0 让下一轮 GPS 生效
+    env["client"].scripts[VIN_A] = [snap(1002.0, 88.0, "2026-01-01T00:02:00Z", lat=36.68, lon=119.18, speed=30.0)]
+    run_polls(poller, 1)
+    st = db.get_trip_state(VIN_A)
+    assert st["is_driving"] == 1 and st["start_odo"] == 1000.0 and st["start_soc"] == 88.0
+    assert db.count_trips(VIN_A) == 0  # 尚未收尾
+
+    # 行驶中：里程继续走 + GPS 点累积（上一轮 speed>0 触发每轮 GPS）
+    # 注：起步轮 GPS 因上一轮快照无 speed 而未取（真实车行为如此），第二轮补上
+    env["client"].scripts[VIN_A] = [snap(1005.0, 85.0, "2026-01-01T00:04:00Z", lat=36.69, lon=119.19, speed=30.0)]
+    run_polls(poller, 1)
+    st = db.get_trip_state(VIN_A)
+    import json as _json
+    pts = _json.loads(st["gps_points"])
+    assert len(pts) == 1 and pts[0][1] == 36.69  # 第二轮补到的第一个 GPS 点
+
+    # 收尾：模拟停驶 20 分钟——把 updated_at 改旧，下一轮即触发关闭
+    db._conn.execute(
+        "UPDATE trip_state SET updated_at=? WHERE vin=?",
+        ((datetime.now(timezone.utc) - timedelta(minutes=TRIP_IDLE_CLOSE_MIN + 1)).strftime("%Y-%m-%dT%H:%M:%SZ"), VIN_A),
+    )
+    db._conn.commit()
+    env["client"].scripts[VIN_A] = [snap(1005.0, 85.0, "2026-01-01T00:24:00Z")]
+    run_polls(poller, 1)
+    trips = db.list_trips(VIN_A)
+    assert len(trips) == 1
+    t = trips[0]
+    assert t["source_type"] == "CLOUD_ONLY"
+    assert t["start_odo"] == 1000.0 and t["end_odo"] == 1005.0
+    assert t["distance_km"] == 5.0
+    # 能耗 = (88-85)/100 * 18.3 = 0.549 kWh
+    assert abs(t["bms_energy_kwh"] - 0.55) < 0.01
+    assert db.get_trip_state(VIN_A)["is_driving"] == 0
+    # 轨迹补全：收尾时合并行程时段内所有快照 GPS 点
+    # 注：起步轮因上一轮快照无 speed 未取 GPS（真实车行为），只有第二轮的点
+    import json as _json2
+    gps = _json2.loads(t["gps_track_json"])
+    assert len(gps) == 1
+    assert gps[0][0] == "2026-01-01T00:04:00Z" and gps[0][1] == 36.69
+
+    # 幂等：同一 trip_id 再收尾一次不会重复入库
+    trip_id = t["trip_id"]
+    st = db.get_trip_state(VIN_A)
+    db.set_trip_state(VIN_A, True, trip_id=trip_id, start_time=st["start_time"],
+                      start_odo=1000.0, start_soc=88.0, last_odo=1005.0,
+                      gps_points=st["gps_points"],
+                      updated_at=(datetime.now(timezone.utc) - timedelta(minutes=TRIP_IDLE_CLOSE_MIN + 1)).strftime("%Y-%m-%dT%H:%M:%SZ"))
+    env["client"].scripts[VIN_A] = [snap(1005.0, 85.0, "2026-01-01T00:26:00Z")]
+    run_polls(poller, 1)
+    assert db.count_trips(VIN_A) == 1  # 仍是 1，无重复

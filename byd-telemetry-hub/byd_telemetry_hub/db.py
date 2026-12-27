@@ -68,6 +68,20 @@ CREATE TABLE IF NOT EXISTS charge_logs (
 );
 CREATE INDEX IF NOT EXISTS ix_charge_vin_time ON charge_logs(vin, start_time);
 
+-- Trip state machine (cloud-only trip detection; survives process restarts).
+CREATE TABLE IF NOT EXISTS trip_state (
+  vin TEXT PRIMARY KEY,
+  trip_id TEXT,                -- 当前/最近行程 id（uuid）
+  is_driving INTEGER,          -- 1=行驶中 0=停驶
+  start_time TEXT,             -- 行程开始（首条里程变化快照）
+  start_odo REAL,
+  start_soc REAL,              -- 行程起点 SOC（收尾时用于估算电池耗电）
+  last_odo REAL,
+  last_soc REAL,
+  gps_points TEXT,             -- JSON [[ts, lat, lon], ...] 轨迹点
+  updated_at TEXT
+);
+
 -- Internal state machine persistence (survives process restarts).
 CREATE TABLE IF NOT EXISTS charge_state (
   vin TEXT PRIMARY KEY,
@@ -140,6 +154,11 @@ class Database:
         for col in ("start_lat", "start_lon", "end_lat", "end_lon", "cost_yuan"):
             if col not in cols("charge_logs"):
                 self._conn.execute(f"ALTER TABLE charge_logs ADD COLUMN {col} REAL")
+        # 行程账本：标记来源（CAR_UPLOAD 车机上报 / CLOUD_ONLY 云端推断）
+        if "source_type" not in cols("car_trips"):
+            self._conn.execute("ALTER TABLE car_trips ADD COLUMN source_type TEXT DEFAULT 'CAR_UPLOAD'")
+        if "charge_id" not in cols("car_trips"):
+            self._conn.execute("ALTER TABLE car_trips ADD COLUMN charge_id TEXT")
         # 微信推送通道已移除（邮件取代），清理历史索引与列
         self._conn.execute("DROP INDEX IF EXISTS ix_charge_pending")
         if "pushed_to_wechat" in cols("charge_logs"):
@@ -228,14 +247,16 @@ class Database:
         fuel_used_l: float | None,
         avg_speed: float | None,
         gps_track_json: str | None,
+        source_type: str = "CAR_UPLOAD",
+        charge_id: str | None = None,
     ) -> bool:
         """Insert a trip; returns False when ``trip_id`` already existed (idempotent)."""
         with self._lock:
             cur = self._conn.execute(
                 """INSERT INTO car_trips
                    (trip_id, vin, start_time, end_time, start_odo, end_odo, distance_km,
-                    bms_energy_kwh, fuel_used_l, avg_speed, gps_track_json)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    bms_energy_kwh, fuel_used_l, avg_speed, gps_track_json, source_type, charge_id)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT(trip_id) DO NOTHING""",
                 (
                     trip_id,
@@ -249,6 +270,8 @@ class Database:
                     fuel_used_l,
                     avg_speed,
                     gps_track_json,
+                    source_type,
+                    charge_id,
                 ),
             )
             self._conn.commit()
@@ -476,3 +499,70 @@ class Database:
                  new_official, new_power_kw, utcnow_iso()),
             )
             self._conn.commit()
+
+    # ------------------------------------------------------------------
+    # trip_state (internal cloud-only trip detection state machine)
+    # ------------------------------------------------------------------
+    def get_trip_state(self, vin: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM trip_state WHERE vin=?", (vin,)
+            ).fetchone()
+        return dict(row) if row else None
+
+    def set_trip_state(
+        self,
+        vin: str,
+        is_driving: bool,
+        trip_id: str | None = None,
+        start_time: str | None = None,
+        start_odo: float | None = None,
+        start_soc: float | None = None,
+        last_odo: float | None = None,
+        last_soc: float | None = None,
+        gps_points: str | None = None,
+        updated_at: str | None = None,
+    ) -> None:
+        """Upsert the per-vin trip state. Only given fields are written."""
+        with self._lock:
+            existing = self.get_trip_state(vin) or {}
+
+            def pick(new: Any, key: str) -> Any:
+                return new if new is not None else existing.get(key)
+
+            self._conn.execute(
+                """INSERT INTO trip_state (vin, trip_id, is_driving, start_time, start_odo,
+                    start_soc, last_odo, last_soc, gps_points, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(vin) DO UPDATE SET
+                     trip_id=excluded.trip_id,
+                     is_driving=excluded.is_driving,
+                     start_time=excluded.start_time,
+                     start_odo=excluded.start_odo,
+                     start_soc=excluded.start_soc,
+                     last_odo=excluded.last_odo,
+                     last_soc=excluded.last_soc,
+                     gps_points=excluded.gps_points,
+                     updated_at=excluded.updated_at""",
+                (
+                    vin,
+                    pick(trip_id, "trip_id"),
+                    1 if is_driving else 0,
+                    pick(start_time, "start_time"),
+                    pick(start_odo, "start_odo"),
+                    pick(start_soc, "start_soc"),
+                    pick(last_odo, "last_odo"),
+                    pick(last_soc, "last_soc"),
+                    pick(gps_points, "gps_points"),
+                    updated_at or utcnow_iso(),
+                ),
+            )
+            self._conn.commit()
+
+    def list_trips(self, vin: str, limit: int = 20) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM car_trips WHERE vin=? ORDER BY start_time DESC, id DESC LIMIT ?",
+                (vin, limit),
+            ).fetchall()
+        return [dict(r) for r in rows]

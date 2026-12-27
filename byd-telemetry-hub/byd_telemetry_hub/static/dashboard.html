@@ -53,7 +53,7 @@ tr:last-child td { border-bottom:none; }
 <script>
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
-function fmtTs(ts){ if(!ts) return "—"; const d=new Date(ts.endsWith("Z")? ts : ts+"Z"); return isNaN(d)? ts : d.toLocaleString("zh-CN",{hour12:false}); }
+function fmtTs(ts){ if(!ts) return "—"; const d=new Date(ts.endsWith("Z")? ts : ts+"Z"); return isNaN(d)? ts : d.toLocaleString("zh-CN",{hour12:false, timeZone:"Asia/Shanghai"}); }
 function rel(ts){ if(!ts) return ""; const s=(Date.now()-new Date(ts+"Z"))/1000; if(s<90) return Math.round(s)+"秒前"; if(s<5400) return (s/60|0)+"分钟前"; if(s<172800) return (s/3600|0)+"小时前"; return fmtTs(ts); }
 // 文字用 HTML（老内核 webview 对 SVG viewBox 缩放支持差，SVG 内文字会缩成几像素）；
 // SVG 只负责画线，preserveAspectRatio=none 拉伸填充即可。
@@ -70,7 +70,7 @@ function spark(id, pts, color){ // pts: [[ts,val],...]
     <svg viewBox="0 0 ${W} ${H}" width="100%" height="${H}" preserveAspectRatio="none">
       <path d="${d}" fill="none" stroke="${color}" stroke-width="2"/>
     </svg>
-    <div class="axis"><span>${esc(pts[0][0].slice(5,16))}</span><span>${esc(pts[pts.length-1][0].slice(5,16))}（最新）</span></div>`;
+    <div class="axis"><span>${esc(fmtTs(pts[0][0]))}</span><span>${esc(fmtTs(pts[pts.length-1][0]))}（最新）</span></div>`;
 }
 
 // 兼容旧内核/内嵌 webview：fetch 不可用或 Response 不完整时回退 XHR
@@ -134,6 +134,18 @@ async function load(){
             <td class="val">${c.wall_charged_kwh!=null?`${c.wall_charged_kwh.toFixed(2)}${c.bms_charged_kwh?`（净 ${c.bms_charged_kwh}）`:""}`:"—"} ${c.cost_yuan!=null?`<span style="color:var(--ok)">≈${c.cost_yuan.toFixed(2)}元</span>`:""}</td>
             <td>${c.odometer_km==null?"—":Math.round(c.odometer_km)}</td><td class="note">${esc(c.source_type)}</td></tr>`).join("")}</table>`;
       } else statsHtml += `<div class="empty">暂无充电账本记录</div>`;
+
+      if(v.trips_recent?.length){
+        statsHtml += `<div class="note" style="margin:8px 0 4px">行程账本（最近 ${v.trips_recent.length} 笔）</div>
+          <table><tr><th>开始</th><th>结束</th><th>结束里程km</th><th>距离km</th><th>耗电kWh</th><th>能耗kWh/百km</th><th>起始里程km</th><th>来源</th></tr>
+          ${v.trips_recent.map(t=>`<tr><td>${esc(fmtTs(t.start_time))}</td><td>${esc(fmtTs(t.end_time))}</td>
+            <td class="val">${t.end_odo!=null?Math.round(t.end_odo):"—"}</td>
+            <td class="val">${t.distance_km!=null?t.distance_km.toFixed(1):"—"}</td>
+            <td class="val">${t.bms_energy_kwh!=null?t.bms_energy_kwh.toFixed(2):"—"}</td>
+            <td class="val">${t.distance_km>0&&t.bms_energy_kwh!=null?`${(t.bms_energy_kwh/t.distance_km*100).toFixed(1)}`:"—"}</td>
+            <td class="note">${t.start_odo!=null?`${Math.round(t.start_odo)}`:"—"}→${t.end_odo!=null?`${Math.round(t.end_odo)}`:"—"}</td>
+            <td class="note">${esc(t.source_type)}</td></tr>`).join("")}</table>`;
+      }
     }
     $("#stats").innerHTML = statsHtml || '<div class="empty">无数据</div>';
 

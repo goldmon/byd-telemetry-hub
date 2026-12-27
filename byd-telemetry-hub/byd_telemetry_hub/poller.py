@@ -41,6 +41,9 @@ _LOGGER = logging.getLogger(__name__)
 # 油量单轮跳升超过该百分点即判定为加油（传感器噪声 ±1~2pp，真实加油通常 +30pp 以上）
 REFUEL_JUMP_PCT = 15.0
 
+# 行程检测：停驶超过该分钟数视为行程结束（车可能长时间等红灯/临时停靠，20 分钟兜底）
+TRIP_IDLE_CLOSE_MIN = 20
+
 
 class Poller:
     def __init__(self, client: AbstractCloudClient, db: Database, config: AppConfig):
@@ -131,6 +134,7 @@ class Poller:
                 raw_json=snap.raw_json,
             )
             await self._track_fuel(vin, snap)
+            await self._track_trip(vin, snap)
             closed = await self._advance_state_machine(vin, snap)
             if self._consec_errors.get(vin):
                 _LOGGER.info("vin=%s recovered after %d failed cycles", vin[-6:], self._consec_errors[vin])
@@ -346,6 +350,157 @@ class Poller:
         return log_id
 
     # ------------------------------------------------------------------
+    # ------------------------------------------------------------------
+    # 行程状态机（纯云端：里程变化 = 行驶；停车 20 分钟收尾入库）
+    # ------------------------------------------------------------------
+    async def _track_trip(self, vin: str, snap: CloudSnapshot) -> None:
+        """云端行程检测：odometer 变化即行驶，停驶 TRIP_IDLE_CLOSE_MIN 后收尾入库。
+
+        与充电状态机正交（充电车里程不变，天然不触发）。GPS 点跟随快照携带的
+        坐标（行驶中每轮都取，停车后 15 分钟一次）；收尾时写入 car_trips，
+        source_type=CLOUD_ONLY。trip_id=uuid 幂等，跨重启由 trip_state 恢复。
+        """
+        db = self._db
+        odo = snap.odometer_km
+        if odo is None:
+            return  # 云端偶尔不回里程，跳过（状态保持不变）
+        st = db.get_trip_state(vin)
+        driving = bool((st or {}).get("is_driving"))
+        now = datetime.now(timezone.utc)
+
+        if driving:
+            # 停车收尾判定：距上次里程变化超过 20 分钟
+            idle = None
+            upd = (st or {}).get("updated_at")
+            if upd:
+                try:
+                    idle = now - datetime.strptime(upd, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+                except ValueError:
+                    pass
+            if idle is not None and idle < timedelta(minutes=TRIP_IDLE_CLOSE_MIN):
+                # 仍在行驶窗口内：更新状态（里程/SOC/GPS 追加）
+                gps_pts = self._append_gps_point(st, snap, now)
+                db.set_trip_state(
+                    vin, True,
+                    start_soc=(st or {}).get("start_soc"),
+                    last_odo=odo, last_soc=snap.soc_pct,
+                    gps_points=gps_pts, updated_at=now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                )
+                return
+            # 收尾：距离/SOC 差/能耗/轨迹
+            start_odo = st.get("start_odo")
+            start_soc = st.get("start_soc")
+            dist = (odo - start_odo) if start_odo is not None else None
+            bms_kwh = None
+            if start_soc is not None and snap.soc_pct is not None and dist and dist > 0:
+                battery_kwh = self._config.vehicles[vin].battery_kwh
+                if battery_kwh is not None:
+                    d_soc = max(0.0, start_soc - snap.soc_pct)  # 行驶只会降（充电车不触发）
+                    bms_kwh = round(d_soc / 100.0 * battery_kwh, 2)
+            start_time = st.get("start_time")
+            end_time = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+            trip_id = st.get("trip_id") or str(uuid.uuid4())
+            # 轨迹补全：合并行程时段内所有快照的 GPS 点（云端只在车机活跃时上报，
+            # 收尾时一次性收齐，比只带最后几个点完整）
+            gps_pts = self._merge_trip_gps(vin, start_time, end_time, st, snap, now)
+            _LOGGER.debug("trip %s merged gps points", trip_id)
+            db.upsert_trip(
+                trip_id=trip_id, vin=vin,
+                start_time=start_time, end_time=end_time,
+                start_odo=start_odo, end_odo=odo, distance_km=dist,
+                bms_energy_kwh=bms_kwh, fuel_used_l=None, avg_speed=None,
+                gps_track_json=gps_pts, source_type="CLOUD_ONLY",
+            )
+            _LOGGER.info(
+                "trip closed vin=%s: %s km, soc %.0f%%->%.0f%%, bms %s kWh",
+                vin[-6:], f"{dist:.0f}" if dist is not None else "?",
+                start_soc or -1, snap.soc_pct if snap.soc_pct is not None else -1,
+                f"{bms_kwh:.1f}" if bms_kwh is not None else "?",
+            )
+            db.set_trip_state(vin, False, trip_id=trip_id,
+                              start_odo=odo, last_odo=odo, last_soc=snap.soc_pct,
+                              gps_points=gps_pts,
+                              updated_at=now.strftime("%Y-%m-%dT%H:%M:%SZ"))
+            return
+
+        # 非行驶中：里程变化 → 开新行程（忽略 0.5km 内的里程表抖动）
+        base_odo = (st or {}).get("last_odo")
+        if base_odo is None:
+            db.set_trip_state(vin, False, last_odo=odo, last_soc=snap.soc_pct,
+                              updated_at=now.strftime("%Y-%m-%dT%H:%M:%SZ"))
+            return
+        if abs(odo - base_odo) >= 1.0:
+            trip_id = str(uuid.uuid4())
+            now_s = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+            db.set_trip_state(
+                vin, True, trip_id=trip_id,
+                start_time=now_s,
+                start_odo=base_odo, start_soc=snap.soc_pct,
+                last_odo=odo, last_soc=snap.soc_pct,
+                gps_points=self._append_gps_point(None, snap, now),
+                updated_at=now_s,
+            )
+            _LOGGER.info("trip started vin=%s at odo=%s", vin[-6:], odo)
+
+    def _merge_trip_gps(
+        self, vin: str, start_time: str | None, end_time: str,
+        st: dict | None, snap: CloudSnapshot, now: datetime,
+    ) -> str | None:
+        """行程收尾：合并 trip_state 累积点 + 时段内全部快照 GPS 点（去重按时间）。
+
+        快照时间戳以**快照自身 timestamp**为准（测试脚本可传任意时间，
+        真实车为云端 UTC）——用快照自身时间做范围过滤，而非轮询时刻。
+        """
+        pts: list = []
+        # 1) trip_state 里累积的点
+        if st:
+            raw = st.get("gps_points")
+            if raw:
+                try:
+                    cached = json.loads(raw)
+                    if isinstance(cached, list):
+                        pts.extend(cached)
+                except (ValueError, TypeError):
+                    pass
+        # 2) 时段内快照（以快照 timestamp 为范围，含最后一轮）
+        if start_time:
+            for row in self._db.snapshots_between(vin, None, None):
+                if row["timestamp"] < start_time:
+                    continue
+                if row["timestamp"] > end_time:
+                    break
+                if row.get("lat") is not None and row.get("lon") is not None:
+                    pts.append([row["timestamp"], round(row["lat"], 5), round(row["lon"], 5)])
+        # 去重（同时间戳只留一个）并按时间排序
+        seen: set = set()
+        uniq = []
+        for p in sorted(pts, key=lambda x: x[0]):
+            if p[0] not in seen:
+                seen.add(p[0])
+                uniq.append(p)
+        return json.dumps(uniq, ensure_ascii=False) if uniq else None
+
+    @staticmethod
+    def _append_gps_point(st: dict | None, snap: CloudSnapshot, now: datetime) -> str | None:
+        """把本轮 GPS 点（如有）追加进 gps_points JSON；无点时保留原值。"""
+        pts: list = []
+        if st:
+            raw = st.get("gps_points")
+            if raw:
+                try:
+                    pts = json.loads(raw)
+                    if not isinstance(pts, list):
+                        pts = []
+                except (ValueError, TypeError):
+                    pts = []
+        if snap.lat is not None and snap.lon is not None:
+            # 时间戳以快照自身 timestamp 为准（非轮询时刻，与 snapshots_between 一致）
+            pts.append([snap.timestamp, round(snap.lat, 5), round(snap.lon, 5)])
+            # 轨迹只保留最近 500 点（2 分钟一轮 ≈ 16 小时）
+            if len(pts) > 500:
+                pts = pts[-500:]
+        return json.dumps(pts, ensure_ascii=False) if pts else None
+
     async def _track_fuel(self, vin: str, snap: CloudSnapshot) -> None:
         """Persist the latest fuel level; on a large upward jump send a refuel email.
 
