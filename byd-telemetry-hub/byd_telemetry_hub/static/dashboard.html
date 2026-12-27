@@ -81,6 +81,7 @@ function spark(id, pts, color){ // pts: [[ts,val],...]
     <div class="axis"><span>min ${mn.toFixed(1)}</span><span>max ${mx.toFixed(1)}</span></div>
     <svg viewBox="0 0 ${W} ${H}" width="100%" height="${H}" preserveAspectRatio="none">
       <path d="${d}" fill="none" stroke="${color}" stroke-width="2"/>
+      <line class="xh" x1="0" y1="0" x2="0" y2="${H}" stroke="#9fb4d8" stroke-width="1" stroke-dasharray="4 4" opacity="0.75" style="display:none"/>
     </svg>
     <div class="axis"><span>${esc(fmtTs(pts[0][0]))}</span><span>${esc(fmtTs(pts[pts.length-1][0]))}（最新）</span></div>`;
   // 鼠标悬停 tooltip：找最近点，显示时间+值，跟随鼠标
@@ -93,6 +94,9 @@ function spark(id, pts, color){ // pts: [[ts,val],...]
     i = Math.max(0, Math.min(pts.length - 1, i));
     const p = pts[i];
     if(!p || p[1]==null) return;
+    // 竖向参考线：吸附到最近数据点的 x，与 tooltip 对齐
+    const xh = svg.querySelector(".xh");
+    if(xh){ const xx = x(i); xh.setAttribute("x1", xx); xh.setAttribute("x2", xx); xh.style.display = ""; }
     const tip = document.getElementById("spark-tip");
     if(!tip) return;
     tip.innerHTML = `${esc(fmtTs(p[0]))}<br><b>${p[1].toFixed(1)}</b>`;
@@ -108,6 +112,8 @@ function spark(id, pts, color){ // pts: [[ts,val],...]
   svg.addEventListener("mouseleave", () => {
     const tip = document.getElementById("spark-tip");
     if(tip) tip.style.display = "none";
+    const xh = svg.querySelector(".xh");
+    if(xh) xh.style.display = "none";
   });
 }
 
