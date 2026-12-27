@@ -246,6 +246,7 @@ def create_app(config: AppConfig, db: Database) -> FastAPI:
                 "snapshots": {"count": cnt, "first_ts": first_ts, "last_ts": last_ts},
                 "charges_total": db.count_charges(vin),
                 "charges_recent": db.list_recent(vin)[:20],
+                "current_odo": (db.latest_snapshot(vin) or {}).get("odometer_km"),
                 "trips_recent": db.list_trips(vin, 10),
                 "refuels": refuels,
                 "soc_trend_24h": trend,
