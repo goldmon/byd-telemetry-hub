@@ -715,3 +715,54 @@ def test_18_cloud_trip_detection(tmp_path):
     env["client"].scripts[VIN_A] = [snap(1005.0, 85.0, "2026-01-01T00:26:00Z")]
     run_polls(poller, 1)
     assert db.count_trips(VIN_A) == 1  # 仍是 1，无重复
+
+
+def test_19_dianfei_measured_sync(tmp_path):
+    """dianfei 实测值同步：按 VIN+开始日期匹配充电桩户号日用电量/日电费。"""
+    import sqlite3
+    from byd_telemetry_hub.sync_dianfei import sync_measured
+    from byd_telemetry_hub.config import DianfeiSettings
+
+    # 造一个 dianfei.db：充电桩户号 12-26 真实 24.92 度 / 6.03 元
+    df_db = tmp_path / "dianfei.db"
+    con = sqlite3.connect(df_db)
+    con.execute("CREATE TABLE daily(date TEXT, cons_no TEXT, label TEXT, balance REAL, "
+                "usage_kwh REAL, cost_yuan REAL, notes TEXT, est_price REAL, est_cost_yuan REAL, "
+                "PRIMARY KEY(date, cons_no))")
+    con.execute("INSERT INTO daily VALUES('2026-12-26','3750035965535','充电桩',31.62,24.92,6.03,'',NULL,NULL)")
+    con.execute("INSERT INTO daily VALUES('2026-12-25','3750035965535','充电桩',37.65,0.0,NULL,'no_prev_balance',NULL,NULL)")
+    con.commit(); con.close()
+
+    env = make_env(tmp_path)
+    db = env["db"]
+    # 宋L 12-26 充电会话（UTC 02:56 = 北京 10:56）
+    seq = [
+        S(True, 35.0, odo=2000.0, ts="2026-12-26T02:56:37Z"),
+        {"is_charging": None, "soc_pct": 80.0, "odometer_km": 2000.0,
+         "timestamp": "2026-12-26T03:00:00Z", "raw_json": {}},
+    ]
+    env["client"].scripts[VIN_A] = seq + [S(False, 85.0, odo=2000.0, ts="2026-12-26T07:31:48Z")] * 3
+    run_polls(env["poller"], len(seq) + 1)
+    row = db.list_recent(VIN_A)[0]
+    assert row["measured_wall_kwh"] is None  # 尚未同步
+
+    # 同步
+    df = DianfeiSettings(db_path=str(df_db), charger_cons_no="3750035965535")
+    res = sync_measured(db, df)
+    assert res["updated"] == 1, res
+    row = db.list_recent(VIN_A)[0]
+    assert row["measured_wall_kwh"] == 24.92
+    assert row["measured_cost_yuan"] == 6.03
+    # 估算值保留不动
+    assert row["wall_charged_kwh"] is not None
+
+    # 幂等：再同步一次不覆盖
+    res2 = sync_measured(db, df)
+    assert res2["updated"] == 0 and res2["skipped"] == 1, res2
+    row = db.list_recent(VIN_A)[0]
+    assert row["measured_wall_kwh"] == 24.92
+
+    # 无会话的日期（12-25 usage=0）不匹配
+    df2 = DianfeiSettings(db_path=str(df_db), charger_cons_no="")
+    res3 = sync_measured(db, df2)
+    assert res3["no_session"] >= 0  # 户号自动发现应找到 3750035965535

@@ -1,58 +1,8 @@
-# ============================================================
-# BYD Telemetry Hub 配置模板
-# 使用: cp config.yaml.example config.yaml && nano config.yaml
-# 所有 REPLACE_* 占位符未替换时，服务会拒绝启动。
-# ============================================================
-
-api:
-  # 车机上报接口 Header: X-API-Token（自己生成的随机长字符串）
-  token: "REPLACE_API_TOKEN"
-
-server:
-  host: 0.0.0.0
-  port: 8088
-
-byd_cloud:
-  # BYD App【车辆授权副账号】的登录名与密码
-  username: "REPLACE_BYD_USERNAME"
-  password: "REPLACE_BYD_PASSWORD"
-  control_pin: ""            # 6位远程控制PIN（可选；仅遥测/记账不需要，远程控车才需要）
-
-  # ---- 云端网关参数（默认中国大陆区，2026-12 实测）----
-  base_url: "https://dilinksuperappserver-cn.byd.auto"   # 新统一比亚迪App网关；勿用 https://byd.auto（非 API 网关，TCP 超时）、dilinkappserver-cn（旧王朝 App 已停止服务）；海外账号改回 https://dilinkappoversea-eu.byd.auto 等
-  country_code: "CN"                    # 登录报文 countryCode，需与注册国家一致
-  region: "CN"                          # 元数据（日志/端点选择参考）
-  language: "zh_CN"
-  time_zone: "Asia/Shanghai"
-  mqtt_enabled: false
-
-poll:
-  interval_minutes: 10   # 云端双车轮询周期
-  vehicle_list_refresh_hours: 24  # 账号级车辆列表刷新周期（失败不阻塞数据轮询）
-  gps_idle_minutes: 15      # GPS 事件驱动：停车时最多每 N 分钟取一次；行驶中每轮都取
-
-# 以 17 位 VIN（大写）为 Key，两台车完全隔离
-vehicles:
-  "AAA00000000000001":   # ← 替换为第一台车的真实 VIN
-    name: "宋L"
-    battery_kwh: 26.6          # 电池包额定容量 kWh（云端按 SOC 差值估算度数用）；留空则不估算，等车机校准
-    charge_efficiency: 0.85    # 电池度/墙侧度 实测≈0.85（2026-12-26 用户实测；wall=ΔSOC×容量÷此值）
-    # fuel_tank_l: 60         # 油箱容量（升，标称值），仅 PHEV：加油邮件里按此估算加注升数；油量本身以云端 API 为准；BEV 不需要
-  "CCC00000000000003":   # ← 替换为第二台车的真实 VIN
-    name: "海鸥智驾版"
-    battery_kwh: 30.08
-    charge_efficiency: 0.85
-
-
-# 充电结束邮件报告（可选）：每次充电结束后发送完整会话信息到邮箱
-email:
-  enabled: false            # true 启用；false 时以下字段可留空
-  smtp_server: ""           # 如 QQ 邮箱 smtp.qq.com / 163 邮箱 smtp.163.com
-  smtp_port: 465            # SSL 端口（QQ/163 均为 465）
-  sender_email: ""          # 发件人邮箱
-  sender_password: ""       # SMTP 授权码（不是登录密码！在邮箱设置→账户里生成）
-  receiver_emails: []       # 收件人列表，可多个：["a@qq.com", "b@163.com"]
-
-storage:
-  db_path: "./byd_telemetry.db"
-  gpx_dir: "./gpx_exports"   # GPX 按 ./gpx_exports/{vin}/ 分子目录存放
+# 充电账本实测值同步（dianfei 项目）：把国网真实日用电量/日电费
+# 自动写入 charge_logs.measured_wall_kwh / measured_cost_yuan。
+# 匹配规则：VIN + 充电开始日期 → 充电桩户号该日 usage_kwh/cost_yuan。
+# 两台车很少同一天充电 → 按"当日唯一充电会话"归属，无歧义。
+dianfei:
+  db_path: "/home/pi/dianfei/data/dianfei.db"   # dianfei 项目的 SQLite；空字符串=禁用同步
+  charger_cons_no: "3750035965535"              # 充电桩户号（daily 表 label=充电桩 的那条）
+  sync_time: "21:30"                            # 每日同步时刻（北京时间；dianfei 20:45 抓取后）

@@ -394,6 +394,28 @@ class Database:
             ).fetchall()
         return [dict(r) for r in rows]
 
+    def list_all_charges(self) -> list[dict[str, Any]]:
+        """All charge logs across VINs, newest first (for dianfei sync)."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM charge_logs ORDER BY start_time DESC, id DESC"
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def update_measured(
+        self,
+        log_id: int,
+        measured_wall_kwh: float | None,
+        measured_cost_yuan: float | None,
+    ) -> None:
+        """Write measured (grid-metered) values; never touches estimates."""
+        with self._lock:
+            self._conn.execute(
+                "UPDATE charge_logs SET measured_wall_kwh=?, measured_cost_yuan=? WHERE id=?",
+                (measured_wall_kwh, measured_cost_yuan, log_id),
+            )
+            self._conn.commit()
+
     # ------------------------------------------------------------------
     # charge_state (internal state machine persistence)
     # ------------------------------------------------------------------

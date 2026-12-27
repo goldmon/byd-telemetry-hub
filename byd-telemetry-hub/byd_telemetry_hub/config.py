@@ -93,6 +93,14 @@ class StorageSettings:
 
 
 @dataclass(frozen=True)
+class DianfeiSettings:
+    """家充电费监控（dianfei 项目）实测值同步源。"""
+    db_path: str = ""            # dianfei.db 路径；空=禁用同步
+    charger_cons_no: str = ""    # 充电桩户号（3750035965535）；空=自动按 label=充电桩 匹配
+    sync_time: str = "21:30"     # 每日同步时刻（北京时间，dianfei 20:45 抓取后）
+
+
+@dataclass(frozen=True)
 class AppConfig:
     api: ApiSettings
     server: ServerSettings
@@ -101,6 +109,7 @@ class AppConfig:
     vehicles: dict[str, VehicleConfig] = field(default_factory=dict)  # key = vin (upper)
     email: EmailSettings = EmailSettings()
     storage: StorageSettings = StorageSettings()
+    dianfei: DianfeiSettings = DianfeiSettings()
 
 
 def _require_str(data: dict[str, Any], section: str, key: str, default: str | None = None) -> str:
@@ -259,6 +268,13 @@ def load_config(path: str | Path) -> AppConfig:
         gpx_dir=str(sto.get("gpx_dir") or "./gpx_exports"),
     )
 
+    df = raw.get("dianfei", {}) or {}
+    dianfei = DianfeiSettings(
+        db_path=str(df.get("db_path") or ""),
+        charger_cons_no=str(df.get("charger_cons_no") or ""),
+        sync_time=str(df.get("sync_time") or "21:30"),
+    )
+
     return AppConfig(
         api=ApiSettings(token=token),
         server=ServerSettings(host=str(srv.get("host") or "0.0.0.0"), port=port),
@@ -271,4 +287,5 @@ def load_config(path: str | Path) -> AppConfig:
         vehicles=vehicles,
         email=email,
         storage=storage,
+        dianfei=dianfei,
     )

@@ -27,6 +27,7 @@ async def _main() -> None:
     from byd_telemetry_hub.config import ConfigError, load_config
     from byd_telemetry_hub.db import Database
     from byd_telemetry_hub.poller import Poller
+    from byd_telemetry_hub.sync_dianfei import sync_measured
 
     cfg_path = os.environ.get("BYD_TELEMETRY_CONFIG", "./config.yaml")
     try:
@@ -49,6 +50,21 @@ async def _main() -> None:
         max_instances=1,
         coalesce=True,
     )
+
+    # 每日同步 dianfei 实测值（国网真实日用电量/日电费 → charge_logs.measured_*）
+    if config.dianfei.db_path:
+        hh, mm = (int(x) for x in config.dianfei.sync_time.split(":", 1))
+        scheduler.add_job(
+            sync_measured,
+            "cron",
+            hour=hh,
+            minute=mm,
+            args=(db, config.dianfei),
+            id="sync_dianfei",
+            max_instances=1,
+            coalesce=True,
+        )
+        _LOGGER.info("dianfei sync scheduled daily at %s", config.dianfei.sync_time)
 
     async def _initial_poll() -> None:
         await asyncio.sleep(3)  # let uvicorn come up first
