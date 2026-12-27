@@ -151,7 +151,8 @@ class Database:
                 self._conn.execute("ALTER TABLE charge_logs DROP COLUMN start_odometer_km")
             except sqlite3.OperationalError:  # pragma: no cover - SQLite < 3.35
                 pass
-        for col in ("start_lat", "start_lon", "end_lat", "end_lon", "cost_yuan"):
+        for col in ("start_lat", "start_lon", "end_lat", "end_lon", "cost_yuan",
+                    "measured_wall_kwh", "measured_cost_yuan"):
             if col not in cols("charge_logs"):
                 self._conn.execute(f"ALTER TABLE charge_logs ADD COLUMN {col} REAL")
         # 行程账本：标记来源（CAR_UPLOAD 车机上报 / CLOUD_ONLY 云端推断）
