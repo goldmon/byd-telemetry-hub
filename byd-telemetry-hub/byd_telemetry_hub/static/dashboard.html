@@ -32,6 +32,11 @@ tr:last-child td { border-bottom:none; }
 .spark-wrap { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:10px 14px; margin-bottom:10px; }
 .spark-title { font-size:12px; color:var(--dim); margin-bottom:4px; display:flex; justify-content:space-between; }
 .spark-wrap .axis { display:flex; justify-content:space-between; font-size:16px; color:#b7c2da; padding:3px 4px; }
+.range-btns { display:flex; gap:6px; margin-bottom:6px; }
+.range-btns button { background:var(--card); border:1px solid var(--line); color:var(--dim); border-radius:6px; padding:2px 10px; font-size:13px; cursor:pointer; }
+.range-btns button.on { background:var(--acc); border-color:var(--acc); color:#0b1220; font-weight:700; }
+.spark-tip { position:fixed; display:none; z-index:99; background:#0d1526; border:1px solid var(--acc); border-radius:6px; padding:4px 8px; font-size:13px; color:#e8eefc; pointer-events:none; white-space:nowrap; }
+.spark-tip b { color:var(--acc); }
 .empty { color:var(--dim); padding:10px 4px; font-size:13px; }
 .err { background:#3a1720; border:1px solid #6b2535; color:#ff8fa3; padding:10px 14px; border-radius:8px; margin-bottom:14px; display:none; }
 </style>
@@ -45,7 +50,14 @@ tr:last-child td { border-bottom:none; }
 <div class="grid" id="cards"><div class="empty">等待数据…</div></div>
 
 <h2>统计</h2>
+<div class="range-btns" id="range-btns">
+  <button data-r="24h" class="on">24小时</button>
+  <button data-r="7d">7天</button>
+  <button data-r="30d">30天</button>
+  <button data-r="all">全部</button>
+</div>
 <div id="stats"><div class="empty">等待数据…</div></div>
+<div class="spark-tip" id="spark-tip"></div>
 
 <h2>全字段明细（realtime 118 字段 + 中文备注）</h2>
 <div id="fields"><div class="empty">等待数据…</div></div>
@@ -71,6 +83,32 @@ function spark(id, pts, color){ // pts: [[ts,val],...]
       <path d="${d}" fill="none" stroke="${color}" stroke-width="2"/>
     </svg>
     <div class="axis"><span>${esc(fmtTs(pts[0][0]))}</span><span>${esc(fmtTs(pts[pts.length-1][0]))}（最新）</span></div>`;
+  // 鼠标悬停 tooltip：找最近点，显示时间+值，跟随鼠标
+  const svg = el.querySelector("svg");
+  svg.addEventListener("mousemove", (e) => {
+    const r = svg.getBoundingClientRect();
+    if(r.width<=0) return;
+    const vx = (e.clientX - r.left) / r.width * W;   // 转 viewBox 坐标
+    let i = Math.round((vx - P) / ((W - 2*P) / Math.max(1, pts.length - 1)));
+    i = Math.max(0, Math.min(pts.length - 1, i));
+    const p = pts[i];
+    if(!p || p[1]==null) return;
+    const tip = document.getElementById("spark-tip");
+    if(!tip) return;
+    tip.innerHTML = `${esc(fmtTs(p[0]))}<br><b>${p[1].toFixed(1)}</b>`;
+    tip.style.display = "block";
+    // 跟随鼠标：默认在右上，靠右/靠下时翻转
+    let left = e.clientX + 14, top = e.clientY - 10;
+    const tw = tip.offsetWidth || 120, th = tip.offsetHeight || 40;
+    if(left + tw > window.innerWidth - 8) left = e.clientX - tw - 14;
+    if(top + th > window.innerHeight - 8) top = e.clientY - th - 10;
+    if(top < 4) top = 4;
+    tip.style.left = left + "px"; tip.style.top = top + "px";
+  });
+  svg.addEventListener("mouseleave", () => {
+    const tip = document.getElementById("spark-tip");
+    if(tip) tip.style.display = "none";
+  });
 }
 
 // 兼容旧内核/内嵌 webview：fetch 不可用或 Response 不完整时回退 XHR
@@ -90,9 +128,10 @@ async function getJSON(url){
   });
 }
 
+let curRange = "24h";
 async function load(){
   try {
-    const [lat, st] = await Promise.all([getJSON("/api/v1/latest"), getJSON("/api/v1/stats")]);
+    const [lat, st] = await Promise.all([getJSON("/api/v1/latest"), getJSON("/api/v1/stats?range=" + curRange)]);
     $("#err").style.display="none";
     $("#updated").textContent = "更新于 "+new Date().toLocaleTimeString("zh-CN",{hour12:false})+"（每60秒自动刷新）";
 
@@ -121,8 +160,9 @@ async function load(){
     for(const [vin,v] of Object.entries(st)){
       const s=v.snapshots||{};
       statsHtml += `<h3 style="font-size:18px;margin:14px 0 6px">${esc(v.name)} <span class="note">（${s.count??0} 条快照 · ${esc(s.first_ts?fmtTs(s.first_ts):"—")} ~ ${esc(s.last_ts?rel(s.last_ts):"—")}）</span></h3>`;
-      statsHtml += `<div class="spark-wrap"><div class="spark-title"><span>SOC 趋势（最近24h，每2分钟一点）</span><span>当前 ${lat[vin]?.soc_pct??v.soc_trend_24h.at(-1)?.at(1) ?? "—"}%</span></div><div class="spark-box" id="sp-${vin}"></div></div>`;
-      if(v.fuel_trend?.length){ statsHtml += `<div class="spark-wrap"><div class="spark-title"><span>油量趋势（DM-i）</span><span>${v.fuel_trend.at(-1)?.at(1) ?? "—"}%</span></div><div class="spark-box" id="sf-${vin}"></div></div>`; }
+      const rangeLabel = {"24h":"最近24小时","7d":"最近7天","30d":"最近30天","all":"全部"}[v.range||"24h"];
+      statsHtml += `<div class="spark-wrap"><div class="spark-title"><span>SOC 趋势（${esc(rangeLabel)}）</span><span>当前 ${lat[vin]?.soc_pct??v.soc_trend?.at(-1)?.at(1) ?? "—"}%</span></div><div class="spark-box" id="sp-${vin}"></div></div>`;
+      if(v.fuel_trend?.length){ statsHtml += `<div class="spark-wrap"><div class="spark-title"><span>油量趋势（DM-i，${esc(rangeLabel)}）</span><span>${v.fuel_trend.at(-1)?.at(1) ?? "—"}%</span></div><div class="spark-box" id="sf-${vin}"></div></div>`; }
       if(v.refuels?.length){
         statsHtml += `<table><tr><th>加油检测时间</th><th>油位变化</th></tr>${v.refuels.map(r=>`<tr><td>${esc(fmtTs(r.ts))}</td><td class="val" style="color:var(--ok)">${r.from_pct}% → ${r.to_pct}%（+${r.to_pct-r.from_pct}pp）</td></tr>`).join("")}</table>`;
       }
@@ -166,7 +206,7 @@ async function load(){
 
     // ---- sparklines & session boxes（DOM 就绪后）----
     for(const [vin,v] of Object.entries(st)){
-      spark("sp-"+vin, v.soc_trend_24h||[], "#4da3ff");
+      spark("sp-"+vin, v.soc_trend||[], "#4da3ff");
       if(v.fuel_trend?.length) spark("sf-"+vin, v.fuel_trend, "#3ddc84");
     }
     for(const [vin,v] of Object.entries(lat)){
@@ -182,6 +222,15 @@ async function load(){
     $("#err").textContent = "加载失败："+e.message+"（Pi 服务是否在线？）";
   }
 }
+// 范围切换：点击按钮重新拉取 stats
+$("#range-btns").addEventListener("click", (e) => {
+  const btn = e.target.closest("button");
+  if(!btn) return;
+  curRange = btn.dataset.r;
+  document.querySelectorAll("#range-btns button").forEach(b => b.classList.toggle("on", b === btn));
+  load();
+});
+
 load(); setInterval(load, 60000);
 </script>
 </body>

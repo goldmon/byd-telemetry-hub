@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import logging
 import secrets
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
@@ -57,6 +58,18 @@ class ChargeSyncIn(BaseModel):
     end_soc: Optional[float] = None
     bms_charged_kwh: float
     timestamp: Optional[str] = None
+
+
+def _downsample(pts: list[list], max_points: int = 1500) -> list[list]:
+    """等间隔降采样（保留首尾），避免大数据量下 SVG path 过大。"""
+    if len(pts) <= max_points:
+        return pts
+    step = (len(pts) - 1) / (max_points - 1)
+    out = [pts[0]]
+    for i in range(1, max_points - 1):
+        out.append(pts[round(i * step)])
+    out.append(pts[-1])
+    return out
 
 
 def create_app(config: AppConfig, db: Database) -> FastAPI:
@@ -201,8 +214,18 @@ def create_app(config: AppConfig, db: Database) -> FastAPI:
         return out
 
     @app.get("/api/v1/stats")
-    async def stats_all() -> dict[str, Any]:
-        """统计区块：充电历史、加油事件（从快照油位跳变重算）、SOC/油量趋势、数据健康。"""
+    async def stats_all(range: str = Query("24h", pattern="^(24h|7d|30d|all)$")) -> dict[str, Any]:
+        """统计区块：充电历史、加油事件（从快照油位跳变重算）、SOC/油量趋势、数据健康。
+
+        ``range`` 控制趋势窗口：24h / 7d / 30d / all。趋势点数超过上限时自动
+        等间隔降采样（保留首尾），保证大数据量下 SVG 不至于过大。
+        """
+        # range → 起始时间（UTC ISO，与快照 timestamp 同格式）
+        now_utc = datetime.now(timezone.utc)
+        span = {"24h": timedelta(hours=24), "7d": timedelta(days=7),
+                "30d": timedelta(days=30)}.get(range)
+        since = (now_utc - span).strftime("%Y-%m-%dT%H:%M:%SZ") if span else None
+
         out: dict[str, Any] = {}
         for vin, vc in config.vehicles.items():
             with db._lock:
@@ -210,22 +233,24 @@ def create_app(config: AppConfig, db: Database) -> FastAPI:
                     "SELECT COUNT(*), MIN(timestamp), MAX(timestamp) FROM cloud_snapshots WHERE vin=?",
                     (vin,),
                 ).fetchone()
-                rows_desc = list(db._conn.execute(
-                    "SELECT timestamp, soc_pct, raw_json FROM cloud_snapshots"
-                    " WHERE vin=? AND raw_json IS NOT NULL ORDER BY id DESC LIMIT 5000",
-                    (vin,),
+                where = "WHERE vin=?" + (" AND timestamp >= ?" if since else "")
+                args = (vin, since) if since else (vin,)
+                rows = list(db._conn.execute(
+                    "SELECT timestamp, soc_pct, raw_json FROM cloud_snapshots "
+                    + where + " ORDER BY timestamp ASC, id ASC",
+                    args,
                 ))
-            # --- 趋势（最近24h，升序）---
+            # --- 趋势（升序）+ 加油事件 ---
             trend: list[list] = []
             fuel_trend: list[list] = []
             refuels: list[dict[str, Any]] = []
             prev_fuel: float | None = None
-            for ts, soc, rj in reversed(rows_desc):
+            for ts, soc, rj in rows:
+                trend.append([ts, soc])
                 try:
                     rt = (json.loads(rj) if isinstance(rj, str) else (rj or {})).get("realtime") or {}
                 except ValueError:
                     rt = {}
-                trend.append([ts, soc])
                 o = rt.get("oilPercent")
                 try:
                     f = None if o in (None, "", "-1") else float(o)
@@ -236,9 +261,8 @@ def create_app(config: AppConfig, db: Database) -> FastAPI:
                     if prev_fuel is not None and f - prev_fuel >= 15.0:
                         refuels.append({"ts": ts, "from_pct": round(prev_fuel), "to_pct": round(f)})
                     prev_fuel = f
-            # 注意：trend/fuel_trend 在上方循环里已是升序（旧→新），只截尾不反转！
-            trend = trend[-720:]
-            fuel_trend = fuel_trend[-1440:]
+            trend = _downsample(trend)
+            fuel_trend = _downsample(fuel_trend)
             refuels = list(reversed(refuels))[:10]
 
             out[vin] = {
@@ -249,7 +273,8 @@ def create_app(config: AppConfig, db: Database) -> FastAPI:
                 "current_odo": (db.latest_snapshot(vin) or {}).get("odometer_km"),
                 "trips_recent": db.list_trips(vin, 10),
                 "refuels": refuels,
-                "soc_trend_24h": trend,
+                "range": range,
+                "soc_trend": trend,
                 "fuel_trend": fuel_trend,
             }
         return out
