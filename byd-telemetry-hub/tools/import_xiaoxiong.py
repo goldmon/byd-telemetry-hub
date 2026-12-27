@@ -128,12 +128,19 @@ def parse_sheet(ws, vin: str, battery: float, name: str, efficiency: float):
         est_wall = None
         if start_soc is not None and end_soc is not None:
             est_wall = round((end_soc - start_soc) / 100.0 * battery / efficiency, 2)
-        # home vs public: home charger uses valley tariff (<=0.45 yuan/kWh) and
-        # has no station name; public DC/AC stations are pricier and named.
+        # 充电类型分类（用户 2026-12-27 确认）：三档效率物理含义不同，不可混算。
+        #   dc     直流快充：单价 > 0.56 元/度（桩端计直流侧电量，绕过车载充电机，效率天然高 ~0.95+）
+        #   home   家充交流：单价 <= 0.45 且无站名且备注无公共关键词（谷电价）
+        #   pub_ac 公共交流：其余
         price = _f(r[c_price]) if c_price is not None else None
         station = str(r[c_station]) if (c_station is not None and r[c_station]) else ""
-        is_home = (price is not None and price <= 0.45 and not station
-                   and not any(k in note for k in ("服务区", "充电站", "亚朵", "吾悦", "国网", "高速", "停车区", "闪充")))
+        if price is not None and price > 0.56:
+            cat = "dc"
+        elif (price is not None and price <= 0.45 and not station
+              and not any(k in note for k in ("服务区", "充电站", "亚朵", "吾悦", "国网", "高速", "停车区", "闪充"))):
+            cat = "home"
+        else:
+            cat = "pub_ac"
         yield {
             "charge_id": str(uuid.uuid4()),
             "vin": vin,
@@ -149,7 +156,7 @@ def parse_sheet(ws, vin: str, battery: float, name: str, efficiency: float):
             "notes": note or None,
             "battery": battery,
             "price": price,
-            "is_home": is_home,
+            "cat": cat,
         }
 
 
@@ -157,7 +164,7 @@ def import_xlsx(xlsx_path: Path, db_path: Path, dry_run: bool = False, force: bo
     wb = openpyxl.load_workbook(xlsx_path, read_only=True)
     con = sqlite3.connect(db_path)
     stats = {"imported": 0, "matched": 0, "skipped": 0}
-    # efficiencies[(vin, scope)] where scope in home/public/all
+    # efficiencies[(vin, scope)] where scope in home/pub_ac/dc/all
     efficiencies: dict[tuple[str, str], list[float]] = {}
     outliers: list[str] = []
 
@@ -223,11 +230,15 @@ def import_xlsx(xlsx_path: Path, db_path: Path, dry_run: bool = False, force: bo
                 d_batt = (sess["end_soc"] - sess["start_soc"]) / 100.0 * battery
                 eff = d_batt / sess["measured_wall_kwh"]
                 if 0.5 <= eff <= 1.05:  # sanity window
-                    scope = "home" if sess["is_home"] else "public"
+                    scope = sess["cat"]
                     efficiencies.setdefault((vin, scope), []).append(eff)
                     efficiencies.setdefault((vin, "all"), []).append(eff)
-                    if eff < 0.75 or eff > 0.97:
-                        outliers.append(f"{sess['bj_date']} {name} {'家充' if sess['is_home'] else '公共'} "
+                    # 离群提示：交流偏低(<0.75)/虚高(>0.97)；直流应≥0.85；任何类型>1.0 物理不可能
+                    cat_name = {"home": "家充交流", "pub_ac": "公共交流", "dc": "直流"}[scope]
+                    suspicious = (eff > 1.0 or (scope == "dc" and eff < 0.85)
+                                  or (scope != "dc" and (eff < 0.75 or eff > 0.97)))
+                    if suspicious:
+                        outliers.append(f"{sess['bj_date']} {name} {cat_name} "
                                         f"eff={eff:.3f} ({sess['measured_wall_kwh']} kWh, "
                                         f"SOC {sess['start_soc']:.0f}->{sess['end_soc']:.0f})")
     if not dry_run:
@@ -238,7 +249,7 @@ def import_xlsx(xlsx_path: Path, db_path: Path, dry_run: bool = False, force: bo
         if not effs:
             continue
         name = next(v[2] for v in SHEETS.values() if v[0] == vin)
-        scope_name = {"home": "家充", "public": "公共", "all": "全部"}[scope]
+        scope_name = {"home": "家充交流", "pub_ac": "公共交流", "dc": "直流快充", "all": "全部"}[scope]
         effs_sorted = sorted(effs)
         n = len(effs_sorted)
         mean = sum(effs) / n
