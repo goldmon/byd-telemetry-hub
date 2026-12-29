@@ -766,3 +766,36 @@ def test_19_dianfei_measured_sync(tmp_path):
     df2 = DianfeiSettings(db_path=str(df_db), charger_cons_no="")
     res3 = sync_measured(db, df2)
     assert res3["no_session"] >= 0  # 户号自动发现应找到 3750035965535
+
+
+def test_20_start_soc_backextrapolation_clamped(tmp_path):
+    """充电开始回推 SOC：官方开始时刻早于检测 → 按功率回推，delay 必须换算成小时。
+
+    2026-12-29 海鸥真实案例：检测 SOC 49%（03:13:07Z），官方开始 03:10:00Z
+    ；chargeTime=北京时间11:10 → UTC 03:10，delay 3.117 分钟。修复前漏除 60 把分钟当小时：49 - (6.4/18.3)×100×3.117
+    ≈ -60，实车（30.08 kWh）算出 start_soc=-17.3、墙侧 39.64 kWh 的荒谬账。
+    """
+    env = make_env(tmp_path)
+    db = env["db"]
+
+    async def fake_charge_info(vin: str):
+        return {"chargeTime": "11:10", "chargingPower": 6.4}
+
+    env["client"].fetch_charge_info = fake_charge_info
+
+    seq = [
+        S(False, 48.0, odo=14635.0, ts="2026-12-29T03:09:07Z"),
+        S(True, 49.0, odo=14635.0, ts="2026-12-29T03:13:07Z"),  # STARTED，delay=3m07s
+        S(True, 100.0, odo=14635.0, ts="2026-12-29T05:45:07Z"),
+        S(False, 100.0, odo=14635.0, ts="2026-12-29T05:55:08Z"),
+    ]
+    env["client"].scripts[VIN_A] = seq
+    run_polls(env["poller"], len(seq))
+
+    row = db.list_recent(VIN_A)[0]
+    # 每小时 34.97pp × (3.117/60)h = 1.82pp → 49.0 - 1.82 = 47.2（修复前为 -60.0）
+    assert row["start_soc"] == 47.2
+    assert row["start_time"] == "2026-12-29T03:10:00Z"  # 官方开始时刻优先
+    assert row["end_soc"] == 100.0
+    # wall = ((100-47.2)/100) × 18.3 / 0.9 = 10.74
+    assert row["wall_charged_kwh"] == 10.74
