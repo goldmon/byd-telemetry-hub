@@ -262,8 +262,9 @@ class Poller:
                 # 海鸥 49% 检测 → 回推出 -17.3%（见 charge_logs id=260）。
                 delay_min = (_utc(snap.timestamp) - _utc(start_time_official)).total_seconds() / 60.0
                 est = snap.soc_pct - power_kw / vc.battery_kwh * 100.0 * (delay_min / 60.0)
-                # 物理范围 clamp：起始 SOC 不低于 0，也不应高于检测时刻读数
-                est_soc = round(max(0.0, min(est, snap.soc_pct)), 1)
+                # 物理范围 clamp：起始 SOC 不低于 0，也不应高于检测时刻读数；
+                # 取整到 1%——云端 SOC 读数粒度就是 1%，回推值不搞假精确小数
+                est_soc = round(max(0.0, min(est, snap.soc_pct)))
 
             db.set_charge_state(
                 vin, True,

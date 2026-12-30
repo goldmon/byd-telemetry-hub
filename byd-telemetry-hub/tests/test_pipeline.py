@@ -793,9 +793,10 @@ def test_20_start_soc_backextrapolation_clamped(tmp_path):
     run_polls(env["poller"], len(seq))
 
     row = db.list_recent(VIN_A)[0]
-    # 每小时 34.97pp × (3.117/60)h = 1.82pp → 49.0 - 1.82 = 47.2（修复前为 -60.0）
-    assert row["start_soc"] == 47.2
+    # 每小时 34.97pp × (3.117/60)h = 1.82pp → 49.0 - 1.82 = 47.18 → 取整 47
+    #（修复前为 -60.0；SOC 读数粒度 1%，回推值不搞假精确小数）
+    assert row["start_soc"] == 47.0
     assert row["start_time"] == "2026-12-29T03:10:00Z"  # 官方开始时刻优先
     assert row["end_soc"] == 100.0
-    # wall = ((100-47.2)/100) × 18.3 / 0.9 = 10.74
-    assert row["wall_charged_kwh"] == 10.74
+    # wall = ((100-47)/100) × 18.3 / 0.9 = 10.78
+    assert row["wall_charged_kwh"] == 10.78
