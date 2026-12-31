@@ -872,7 +872,8 @@ def test_22_trip_charging_guards_and_junk_filter(tmp_path):
        挪车 2km 到桩位后插枪，旧逻辑 20 分钟后才收尾，end SOC 是充进去的
        19%，能耗算成 0；新逻辑在插枪瞬间收尾，end SOC = 15。
     ① 充电中里程跳变不开行程（毛刺静默吸收）。
-    ③ 垃圾过滤：零能耗且 ≤2km 丢弃；GPS 无位移丢弃。
+    ③ 过滤原则（用户 2026-12-31 确认）：只在 GPS 证明原地不动时丢
+       （里程表毛刺）；真实位移一律保留，哪怕 SOC 粒度量不出能耗。
     """
     from datetime import datetime, timedelta, timezone
     from byd_telemetry_hub.poller import TRIP_IDLE_CLOSE_MIN
@@ -919,7 +920,9 @@ def test_22_trip_charging_guards_and_junk_filter(tmp_path):
     st = db.get_trip_state(VIN_A)
     assert st["is_driving"] == 0 and st["last_odo"] == 1010.0
 
-    # 防护③a：零能耗短程（2km、SOC 不动）→ 丢弃不入库
+    # 防护③a：零能耗短程（2km、SOC 不动、无 GPS 证据）→ 保留。
+    # 挪车/短途在 SOC 1% 粒度下量不出能耗，但事件本身是真的，
+    # 宁可多记不可误删（用户 2026-12-31 确认）
     env["client"].scripts[VIN_A] = [
         snap(1010.0, 90.0, "2026-01-01T00:40:00Z"),   # 充电结束
         snap(1012.0, 90.0, "2026-01-01T00:42:00Z"),   # 跳 2km → 开行程
@@ -928,10 +931,10 @@ def test_22_trip_charging_guards_and_junk_filter(tmp_path):
     rewind_idle()
     env["client"].scripts[VIN_A] = [snap(1012.0, 90.0, "2026-01-01T01:05:00Z")]
     run_polls(poller, 1)
-    assert db.count_trips(VIN_A) == 1  # 被丢弃，账本不变
+    assert db.count_trips(VIN_A) == 2  # 保留：无 GPS 反证不丢
     assert db.get_trip_state(VIN_A)["is_driving"] == 0
 
-    # 防护③b：里程跳 5km 但 GPS 原地不动（SOC 也不动）→ 毛刺，丢弃。
+    # 防护③b：里程跳 5km 但 GPS 证明原地不动（SOC 也不动）→ 毛刺，丢弃。
     # 快照必须带 speed>0：_gps_due 是事件驱动门控，无 speed 时后续轮次
     # fetch_gps=False → fake client 返回 lat=None → 轨迹只剩单点，位移判定失效
     # 两个坑：
@@ -950,5 +953,5 @@ def test_22_trip_charging_guards_and_junk_filter(tmp_path):
         snap(1017.0, 90.0, "2026-01-01T01:35:00Z", lat=36.68, lon=119.18, speed=12.0),
     ]
     run_polls(poller, 1)
-    assert db.count_trips(VIN_A) == 1  # 仍是 1，GPS 无位移被丢弃
+    assert db.count_trips(VIN_A) == 2  # 仍是 2：GPS 无位移被丢弃
     assert db.get_trip_state(VIN_A)["is_driving"] == 0

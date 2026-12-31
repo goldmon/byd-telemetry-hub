@@ -43,11 +43,10 @@ REFUEL_JUMP_PCT = 15.0
 
 # 行程检测：停驶超过该分钟数视为行程结束（车可能长时间等红灯/临时停靠，20 分钟兜底）
 TRIP_IDLE_CLOSE_MIN = 20
-# 行程有效性过滤（2026-12-31 审计）：
-# - GPS 轨迹最大位移低于该值 → 里程表停驶毛刺（海鸥曾两次停着跳 1km）
-# - 能耗为 0 且里程 ≤ 该值 → 挪车/停车抖动，SOC 1% 粒度量不出来（宋L 12-31 挪车案例）
+# 行程有效性过滤（2026-12-31 审计）：GPS 轨迹最大位移低于该值 → 里程表
+# 停驶毛刺（海鸥曾两次停着跳 1km），丢弃。用户原则：真实位移一律保留——
+# 哪怕 SOC 1% 粒度量不出能耗（挪车 2km/0 能耗也是真实事件），宁可多记不可丢真。
 TRIP_GPS_DISP_MIN_KM = 0.3
-TRIP_JUNK_MAX_KM = 2.0
 
 
 def _haversine_km(a: tuple[float, float], b: tuple[float, float]) -> float:
@@ -374,7 +373,7 @@ class Poller:
         ① 充电中不开行程（里程跳变视为毛刺静默吸收）；
         ② 行驶中一旦开始充电立即收尾（否则收尾落在充电中，end SOC 被充高
         的电污染，能耗永远算 0——每个“开车到家就充电”的日子都会中招）；
-        ③ 收尾时过滤垃圾行程：GPS 无位移（里程表毛刺）或零能耗且 ≤2km（挪车）。
+        ③ 收尾时只在 GPS 证明车没动（里程表毛刺）时丢弃；真实位移保留。
         GPS 点跟随快照携带的坐标（行驶中每轮都取，停车后 15 分钟一次）；
         收尾时写入 car_trips，source_type=CLOUD_ONLY。trip_id=uuid 幂等，
         跨重启由 trip_state 恢复。
@@ -432,10 +431,10 @@ class Poller:
             # 收尾时一次性收齐，比只带最后几个点完整）
             gps_pts = self._merge_trip_gps(vin, start_time, end_time, st, snap, now)
             _LOGGER.debug("trip %s merged gps points", trip_id)
-            # 防护③：垃圾行程过滤（只丢不入库，状态基线照常复位）
+            # 防护③：只在 GPS 证明原地不动时丢弃（里程表毛刺）；
+            # 真实位移（哪怕能耗量不出）保留，无 GPS 证据时宁可保留
             disp = self._gps_max_disp(gps_pts)
-            if ((disp is not None and disp < TRIP_GPS_DISP_MIN_KM)
-                    or (bms_kwh == 0 and dist is not None and dist <= TRIP_JUNK_MAX_KM)):
+            if disp is not None and disp < TRIP_GPS_DISP_MIN_KM:
                 _LOGGER.warning(
                     "trip discarded vin=%s: %s km, bms=%s, gps_disp=%s km",
                     vin[-6:], f"{dist:.0f}" if dist is not None else "?",
