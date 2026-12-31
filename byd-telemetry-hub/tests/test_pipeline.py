@@ -800,3 +800,66 @@ def test_20_start_soc_backextrapolation_clamped(tmp_path):
     assert row["end_soc"] == 100.0
     # wall = ((100-47)/100) × 18.3 / 0.9 = 10.78
     assert row["wall_charged_kwh"] == 10.78
+
+
+def test_21_trip_idle_clock_only_moves_with_odo(tmp_path):
+    """回归（2026-12-31）：行程空闲时钟只在里程真正变化时推进。
+
+    修复前 updated_at 每轮轮询都刷新——车停着 updated_at 也被推新，idle 判定
+    永远到不了 20 分钟，行程永远收不了尾。生产上两车行程卡在 is_driving=1
+    积压 100+ km，行程账本自 12-27 起再未更新。test_18 靠手动把 updated_at
+    改旧强制收尾，掩盖了这个缺陷。
+    """
+    from datetime import datetime, timedelta, timezone
+    from byd_telemetry_hub.poller import TRIP_IDLE_CLOSE_MIN
+
+    env = make_env(tmp_path)
+    db, poller = env["db"], env["poller"]
+
+    def snap(odo, soc, ts, speed=None):
+        d = S(False, soc, odo=odo, ts=ts)
+        if speed is not None:
+            d["speed"] = speed
+        return d
+
+    # 停驶基线
+    env["client"].scripts[VIN_A] = [snap(1000.0, 90.0, "2026-01-01T00:00:00Z")]
+    run_polls(poller, 1)
+
+    # 起步：里程跳 2km → 开行程
+    env["client"].scripts[VIN_A] = [snap(1002.0, 88.0, "2026-01-01T00:02:00Z", speed=30.0)]
+    run_polls(poller, 1)
+    st = db.get_trip_state(VIN_A)
+    assert st["is_driving"] == 1
+
+    # 把时钟拨回 5 分钟前（仍在 20 分钟窗口内，不会触发收尾），
+    # 再连续两轮停驶轮询（里程不变）：时钟不得被刷新——回归核心点，
+    # 拨回已知旧值做确定性断言，不受轮询同秒干扰
+    old_ts = (datetime.now(timezone.utc) - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    db._conn.execute("UPDATE trip_state SET updated_at=? WHERE vin=?", (old_ts, VIN_A))
+    db._conn.commit()
+    env["client"].scripts[VIN_A] = [snap(1002.0, 88.0, "2026-01-01T00:04:00Z")]
+    run_polls(poller, 1)
+    env["client"].scripts[VIN_A] = [snap(1002.0, 88.0, "2026-01-01T00:06:00Z")]
+    run_polls(poller, 1)
+    st = db.get_trip_state(VIN_A)
+    assert st["updated_at"] == old_ts
+
+    # 里程再变：时钟应被推回现在，last_odo 跟随
+    env["client"].scripts[VIN_A] = [snap(1005.0, 85.0, "2026-01-01T00:08:00Z", speed=30.0)]
+    run_polls(poller, 1)
+    st = db.get_trip_state(VIN_A)
+    assert st["updated_at"] > old_ts and st["last_odo"] == 1005.0
+
+    # 模拟停驶超 20 分钟 → 自然收尾
+    db._conn.execute(
+        "UPDATE trip_state SET updated_at=? WHERE vin=?",
+        ((datetime.now(timezone.utc) - timedelta(minutes=TRIP_IDLE_CLOSE_MIN + 1)).strftime("%Y-%m-%dT%H:%M:%SZ"), VIN_A),
+    )
+    db._conn.commit()
+    env["client"].scripts[VIN_A] = [snap(1005.0, 85.0, "2026-01-01T00:28:00Z")]
+    run_polls(poller, 1)
+    trips = db.list_trips(VIN_A)
+    assert len(trips) == 1
+    assert trips[0]["distance_km"] == 5.0
+    assert db.get_trip_state(VIN_A)["is_driving"] == 0

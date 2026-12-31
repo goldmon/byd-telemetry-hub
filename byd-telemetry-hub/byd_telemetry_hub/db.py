@@ -588,7 +588,8 @@ class Database:
                     pick(last_odo, "last_odo"),
                     pick(last_soc, "last_soc"),
                     pick(gps_points, "gps_points"),
-                    updated_at or utcnow_iso(),
+                    # 传 None = 保留现值（行程空闲时钟只在里程变化时推进）
+                    pick(updated_at, "updated_at") or utcnow_iso(),
                 ),
             )
             self._conn.commit()

@@ -377,13 +377,19 @@ class Poller:
                 except ValueError:
                     pass
             if idle is not None and idle < timedelta(minutes=TRIP_IDLE_CLOSE_MIN):
-                # 仍在行驶窗口内：更新状态（里程/SOC/GPS 追加）
+                # 仍在行驶窗口内：更新状态（里程/SOC/GPS 追加）。
+                # 坑：updated_at 只能在里程真正变化时刷新——之前每轮轮询都刷，
+                # 车停着 updated_at 也被推新，idle 永远到不了 20 分钟，行程
+                # 永远收不了尾（2026-12-31 发现两车行程积压 100+ km 未关闭）。
+                prev_odo = (st or {}).get("last_odo")
+                odo_changed = prev_odo is None or abs(odo - prev_odo) >= 0.5
                 gps_pts = self._append_gps_point(st, snap, now)
                 db.set_trip_state(
                     vin, True,
                     start_soc=(st or {}).get("start_soc"),
                     last_odo=odo, last_soc=snap.soc_pct,
-                    gps_points=gps_pts, updated_at=now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    gps_points=gps_pts,
+                    updated_at=now.strftime("%Y-%m-%dT%H:%M:%SZ") if odo_changed else None,
                 )
                 return
             # 收尾：距离/SOC 差/能耗/轨迹
