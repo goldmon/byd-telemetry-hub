@@ -863,3 +863,92 @@ def test_21_trip_idle_clock_only_moves_with_odo(tmp_path):
     assert len(trips) == 1
     assert trips[0]["distance_km"] == 5.0
     assert db.get_trip_state(VIN_A)["is_driving"] == 0
+
+
+def test_22_trip_charging_guards_and_junk_filter(tmp_path):
+    """回归（2026-12-31 审计）：行程三重防护。
+
+    ② 充电开始立即收尾且 end SOC 不被充电电流污染——宋L 12-31 11:40 案例：
+       挪车 2km 到桩位后插枪，旧逻辑 20 分钟后才收尾，end SOC 是充进去的
+       19%，能耗算成 0；新逻辑在插枪瞬间收尾，end SOC = 15。
+    ① 充电中里程跳变不开行程（毛刺静默吸收）。
+    ③ 垃圾过滤：零能耗且 ≤2km 丢弃；GPS 无位移丢弃。
+    """
+    from datetime import datetime, timedelta, timezone
+    from byd_telemetry_hub.poller import TRIP_IDLE_CLOSE_MIN
+
+    env = make_env(tmp_path)
+    db, poller = env["db"], env["poller"]
+
+    def snap(odo, soc, ts, lat=None, lon=None, chg=None, speed=None):
+        d = S(chg, soc, odo=odo, ts=ts)
+        if lat is not None:
+            d["lat"], d["lon"] = lat, lon
+        if speed is not None:
+            d["speed"] = speed
+        return d
+
+    def rewind_idle():
+        db._conn.execute(
+            "UPDATE trip_state SET updated_at=? WHERE vin=?",
+            ((datetime.now(timezone.utc)
+              - timedelta(minutes=TRIP_IDLE_CLOSE_MIN + 1)).strftime("%Y-%m-%dT%H:%M:%SZ"), VIN_A))
+        db._conn.commit()
+
+    # 基线 → 行驶 8km（SOC 80→76）→ 插枪：防护②在插枪瞬间收尾，
+    # end SOC = 76（未被后续充电读数污染），bms = 1pp × 18.3 = 0.18
+    seq_a = [
+        snap(1000.0, 80.0, "2026-01-01T00:00:00Z"),
+        snap(1005.0, 77.0, "2026-01-01T00:02:00Z", lat=36.68, lon=119.18, speed=30.0),
+        snap(1008.0, 76.0, "2026-01-01T00:04:00Z", lat=36.70, lon=119.20, speed=20.0),
+        snap(1008.0, 76.0, "2026-01-01T00:06:00Z", chg=True),   # 插枪 → 立即收尾
+        snap(1008.0, 85.0, "2026-01-01T00:20:00Z", chg=True),   # 充电中，已无关
+    ]
+    env["client"].scripts[VIN_A] = seq_a
+    run_polls(poller, len(seq_a))
+    trips = db.list_trips(VIN_A)
+    assert len(trips) == 1
+    assert trips[0]["distance_km"] == 8.0
+    assert abs(trips[0]["bms_energy_kwh"] - 0.18) < 0.01  # (77-76)/100×18.3
+    assert db.get_trip_state(VIN_A)["is_driving"] == 0
+
+    # 防护①：充电中里程跳 2km → 不开行程，毛刺吸进基线
+    env["client"].scripts[VIN_A] = [snap(1010.0, 90.0, "2026-01-01T00:22:00Z", chg=True)]
+    run_polls(poller, 1)
+    assert db.count_trips(VIN_A) == 1
+    st = db.get_trip_state(VIN_A)
+    assert st["is_driving"] == 0 and st["last_odo"] == 1010.0
+
+    # 防护③a：零能耗短程（2km、SOC 不动）→ 丢弃不入库
+    env["client"].scripts[VIN_A] = [
+        snap(1010.0, 90.0, "2026-01-01T00:40:00Z"),   # 充电结束
+        snap(1012.0, 90.0, "2026-01-01T00:42:00Z"),   # 跳 2km → 开行程
+    ]
+    run_polls(poller, 2)
+    rewind_idle()
+    env["client"].scripts[VIN_A] = [snap(1012.0, 90.0, "2026-01-01T01:05:00Z")]
+    run_polls(poller, 1)
+    assert db.count_trips(VIN_A) == 1  # 被丢弃，账本不变
+    assert db.get_trip_state(VIN_A)["is_driving"] == 0
+
+    # 防护③b：里程跳 5km 但 GPS 原地不动（SOC 也不动）→ 毛刺，丢弃。
+    # 快照必须带 speed>0：_gps_due 是事件驱动门控，无 speed 时后续轮次
+    # fetch_gps=False → fake client 返回 lat=None → 轨迹只剩单点，位移判定失效
+    # 两个坑：
+    # - _gps_due 是事件驱动门控（speed>0 每轮取，否则最多 15 分钟一次）；
+    #   前面场景设过 _last_gps_fetch 且上轮快照无 speed，需手动清掉模拟
+    #   门控过期，否则本轮 fetch_gps=False → lat=None → 轨迹没点
+    # - 快照要带 speed>0，保活轮的 GPS 门控才打得开
+    poller._last_gps_fetch.pop(VIN_A, None)
+    env["client"].scripts[VIN_A] = [
+        snap(1014.0, 90.0, "2026-01-01T01:10:00Z", lat=36.68, lon=119.18, speed=12.0),
+        snap(1014.0, 90.0, "2026-01-01T01:12:00Z", lat=36.68, lon=119.18, speed=12.0),
+    ]
+    run_polls(poller, 2)
+    rewind_idle()
+    env["client"].scripts[VIN_A] = [
+        snap(1017.0, 90.0, "2026-01-01T01:35:00Z", lat=36.68, lon=119.18, speed=12.0),
+    ]
+    run_polls(poller, 1)
+    assert db.count_trips(VIN_A) == 1  # 仍是 1，GPS 无位移被丢弃
+    assert db.get_trip_state(VIN_A)["is_driving"] == 0

@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -42,6 +43,20 @@ REFUEL_JUMP_PCT = 15.0
 
 # 行程检测：停驶超过该分钟数视为行程结束（车可能长时间等红灯/临时停靠，20 分钟兜底）
 TRIP_IDLE_CLOSE_MIN = 20
+# 行程有效性过滤（2026-12-31 审计）：
+# - GPS 轨迹最大位移低于该值 → 里程表停驶毛刺（海鸥曾两次停着跳 1km）
+# - 能耗为 0 且里程 ≤ 该值 → 挪车/停车抖动，SOC 1% 粒度量不出来（宋L 12-31 挪车案例）
+TRIP_GPS_DISP_MIN_KM = 0.3
+TRIP_JUNK_MAX_KM = 2.0
+
+
+def _haversine_km(a: tuple[float, float], b: tuple[float, float]) -> float:
+    """两点间大圆距离（km）。"""
+    lat1, lon1 = math.radians(a[0]), math.radians(a[1])
+    lat2, lon2 = math.radians(b[0]), math.radians(b[1])
+    h = (math.sin((lat2 - lat1) / 2) ** 2
+         + math.cos(lat1) * math.cos(lat2) * math.sin((lon2 - lon1) / 2) ** 2)
+    return 6371.0 * 2 * math.asin(math.sqrt(h))
 
 
 class Poller:
@@ -355,9 +370,14 @@ class Poller:
     async def _track_trip(self, vin: str, snap: CloudSnapshot) -> None:
         """云端行程检测：odometer 变化即行驶，停驶 TRIP_IDLE_CLOSE_MIN 后收尾入库。
 
-        与充电状态机正交（充电车里程不变，天然不触发）。GPS 点跟随快照携带的
-        坐标（行驶中每轮都取，停车后 15 分钟一次）；收尾时写入 car_trips，
-        source_type=CLOUD_ONLY。trip_id=uuid 幂等，跨重启由 trip_state 恢复。
+        与充电状态机正交，但有三重防护（2026-12-31 审计后加）：
+        ① 充电中不开行程（里程跳变视为毛刺静默吸收）；
+        ② 行驶中一旦开始充电立即收尾（否则收尾落在充电中，end SOC 被充高
+        的电污染，能耗永远算 0——每个“开车到家就充电”的日子都会中招）；
+        ③ 收尾时过滤垃圾行程：GPS 无位移（里程表毛刺）或零能耗且 ≤2km（挪车）。
+        GPS 点跟随快照携带的坐标（行驶中每轮都取，停车后 15 分钟一次）；
+        收尾时写入 car_trips，source_type=CLOUD_ONLY。trip_id=uuid 幂等，
+        跨重启由 trip_state 恢复。
         """
         db = self._db
         odo = snap.odometer_km
@@ -368,6 +388,8 @@ class Poller:
         now = datetime.now(timezone.utc)
 
         if driving:
+            # 防护②：充电开始 = 行驶结束，立即收尾，end SOC 取充电前读数
+            charging_now = snap.is_charging == 1
             # 停车收尾判定：距上次里程变化超过 20 分钟
             idle = None
             upd = (st or {}).get("updated_at")
@@ -376,7 +398,8 @@ class Poller:
                     idle = now - datetime.strptime(upd, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
                 except ValueError:
                     pass
-            if idle is not None and idle < timedelta(minutes=TRIP_IDLE_CLOSE_MIN):
+            if (idle is not None and idle < timedelta(minutes=TRIP_IDLE_CLOSE_MIN)
+                    and not charging_now):
                 # 仍在行驶窗口内：更新状态（里程/SOC/GPS 追加）。
                 # 坑：updated_at 只能在里程真正变化时刷新——之前每轮轮询都刷，
                 # 车停着 updated_at 也被推新，idle 永远到不了 20 分钟，行程
@@ -409,6 +432,19 @@ class Poller:
             # 收尾时一次性收齐，比只带最后几个点完整）
             gps_pts = self._merge_trip_gps(vin, start_time, end_time, st, snap, now)
             _LOGGER.debug("trip %s merged gps points", trip_id)
+            # 防护③：垃圾行程过滤（只丢不入库，状态基线照常复位）
+            disp = self._gps_max_disp(gps_pts)
+            if ((disp is not None and disp < TRIP_GPS_DISP_MIN_KM)
+                    or (bms_kwh == 0 and dist is not None and dist <= TRIP_JUNK_MAX_KM)):
+                _LOGGER.warning(
+                    "trip discarded vin=%s: %s km, bms=%s, gps_disp=%s km",
+                    vin[-6:], f"{dist:.0f}" if dist is not None else "?",
+                    bms_kwh, f"{disp:.2f}" if disp is not None else "?")
+                db.set_trip_state(vin, False, trip_id=trip_id,
+                                  start_odo=odo, last_odo=odo, last_soc=snap.soc_pct,
+                                  gps_points=None,
+                                  updated_at=now.strftime("%Y-%m-%dT%H:%M:%SZ"))
+                return
             db.upsert_trip(
                 trip_id=trip_id, vin=vin,
                 start_time=start_time, end_time=end_time,
@@ -417,10 +453,11 @@ class Poller:
                 gps_track_json=gps_pts, source_type="CLOUD_ONLY",
             )
             _LOGGER.info(
-                "trip closed vin=%s: %s km, soc %.0f%%->%.0f%%, bms %s kWh",
+                "trip closed vin=%s: %s km, soc %.0f%%->%.0f%%, bms %s kWh (%s)",
                 vin[-6:], f"{dist:.0f}" if dist is not None else "?",
                 start_soc or -1, snap.soc_pct if snap.soc_pct is not None else -1,
                 f"{bms_kwh:.1f}" if bms_kwh is not None else "?",
+                "charging-start" if charging_now else "idle",
             )
             db.set_trip_state(vin, False, trip_id=trip_id,
                               start_odo=odo, last_odo=odo, last_soc=snap.soc_pct,
@@ -430,6 +467,12 @@ class Poller:
 
         # 非行驶中：里程变化 → 开新行程（忽略 0.5km 内的里程表抖动）
         base_odo = (st or {}).get("last_odo")
+        # 防护①：充电车不开行程——里程跳变视为云端毛刺，静默吸收进基线
+        if snap.is_charging == 1:
+            if base_odo is None or abs(odo - base_odo) >= 0.5:
+                db.set_trip_state(vin, False, last_odo=odo, last_soc=snap.soc_pct,
+                                  updated_at=now.strftime("%Y-%m-%dT%H:%M:%SZ"))
+            return
         if base_odo is None:
             db.set_trip_state(vin, False, last_odo=odo, last_soc=snap.soc_pct,
                               updated_at=now.strftime("%Y-%m-%dT%H:%M:%SZ"))
@@ -446,6 +489,29 @@ class Poller:
                 updated_at=now_s,
             )
             _LOGGER.info("trip started vin=%s at odo=%s", vin[-6:], odo)
+
+    @staticmethod
+    def _gps_max_disp(gps_pts_json: str | None) -> float | None:
+        """轨迹 GPS 点两两间最大距离（km）；点不足 2 个返回 None（无法判定）。"""
+        if not gps_pts_json:
+            return None
+        try:
+            pts = json.loads(gps_pts_json)
+        except (ValueError, TypeError):
+            return None
+        if not isinstance(pts, list):
+            return None
+        coords = [tuple(p[1:3]) for p in pts
+                  if isinstance(p, (list, tuple)) and len(p) >= 3]
+        if len(coords) < 2:
+            return None
+        best = 0.0
+        for i in range(len(coords)):
+            for j in range(i + 1, len(coords)):
+                d = _haversine_km(coords[i], coords[j])
+                if d > best:
+                    best = d
+        return best
 
     def _merge_trip_gps(
         self, vin: str, start_time: str | None, end_time: str,
