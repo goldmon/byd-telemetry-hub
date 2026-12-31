@@ -955,3 +955,27 @@ def test_22_trip_charging_guards_and_junk_filter(tmp_path):
     run_polls(poller, 1)
     assert db.count_trips(VIN_A) == 2  # 仍是 2：GPS 无位移被丢弃
     assert db.get_trip_state(VIN_A)["is_driving"] == 0
+
+    # 防护③c：GPS 盲区挪车（海鸥 12-29 车库挪车场景）——挪车全程车机不开
+    # （行程中无 GPS），但起点前最后定位（充电位 A）与起点后轨迹（新位 B）
+    # 不同 → 前后对比判真 → 保留。零能耗（SOC 不掉）但位移 ≥ 阈值。
+    # 快照 ts 用 真实now±1h：前置定位必须落在 start_time 之前才能被
+    # _pre_post_disp 取到（假 ts 2026-01-01 会全部早于真实 start_time）
+    _now = datetime.now(timezone.utc)
+    _pre_ts = (_now - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    _trip_ts = (_now + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    env["client"].scripts[VIN_A] = [
+        snap(1017.0, 90.0, _pre_ts, lat=36.60, lon=119.10, speed=12.0),  # 停充电位 A
+    ]
+    run_polls(poller, 1)
+    env["client"].scripts[VIN_A] = [
+        snap(1018.0, 90.0, _trip_ts, lat=36.62, lon=119.12, speed=12.0),  # 盲区挪车→跳 1km
+    ]
+    run_polls(poller, 1)
+    rewind_idle()
+    env["client"].scripts[VIN_A] = [
+        snap(1018.0, 90.0, _trip_ts, lat=36.62, lon=119.12, speed=12.0),  # 收尾
+    ]
+    run_polls(poller, 1)
+    assert db.count_trips(VIN_A) == 3  # 保留：前后位移 ≈2.8km ≥ 阈值
+    assert db.get_trip_state(VIN_A)["is_driving"] == 0

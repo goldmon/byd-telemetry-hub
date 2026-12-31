@@ -43,10 +43,12 @@ REFUEL_JUMP_PCT = 15.0
 
 # 行程检测：停驶超过该分钟数视为行程结束（车可能长时间等红灯/临时停靠，20 分钟兜底）
 TRIP_IDLE_CLOSE_MIN = 20
-# 行程有效性过滤（2026-12-31 审计）：GPS 轨迹最大位移低于该值 → 里程表
-# 停驶毛刺（海鸥曾两次停着跳 1km），丢弃。用户原则：真实位移一律保留——
-# 哪怕 SOC 1% 粒度量不出能耗（挪车 2km/0 能耗也是真实事件），宁可多记不可丢真。
-TRIP_GPS_DISP_MIN_KM = 0.3
+# 行程有效性过滤（2026-12-31 审计+用户纠正）：零能耗且"起点前最后 GPS 定位"
+# 与"起点后轨迹"位移 < 阈值 → 里程表停驶毛刺（海鸥 12-31 01:40 案例），丢弃。
+# 阈值 150m：远高于 GPS 噪声（~30m）、远低于真实挪车（海鸥 12-29 车库挪车
+# 直线约 250m/里程 1km）。真实挪车可能整个落在 GPS 盲区（挪车时车机不开），
+# 但前后对比仍能识别：前置定位=旧位置（如充电位），与新位置不同。
+TRIP_GPS_DISP_MIN_KM = 0.15
 
 
 def _haversine_km(a: tuple[float, float], b: tuple[float, float]) -> float:
@@ -373,7 +375,8 @@ class Poller:
         ① 充电中不开行程（里程跳变视为毛刺静默吸收）；
         ② 行驶中一旦开始充电立即收尾（否则收尾落在充电中，end SOC 被充高
         的电污染，能耗永远算 0——每个“开车到家就充电”的日子都会中招）；
-        ③ 收尾时只在 GPS 证明车没动（里程表毛刺）时丢弃；真实位移保留。
+        ③ 收尾时只在"零能耗且 GPS 前后对比证明车没动"时丢弃（里程表
+          停驶毛刺）；真实位移保留，哪怕能耗量不出、挪车全程在 GPS 盲区。
         GPS 点跟随快照携带的坐标（行驶中每轮都取，停车后 15 分钟一次）；
         收尾时写入 car_trips，source_type=CLOUD_ONLY。trip_id=uuid 幂等，
         跨重启由 trip_state 恢复。
@@ -431,12 +434,15 @@ class Poller:
             # 收尾时一次性收齐，比只带最后几个点完整）
             gps_pts = self._merge_trip_gps(vin, start_time, end_time, st, snap, now)
             _LOGGER.debug("trip %s merged gps points", trip_id)
-            # 防护③：只在 GPS 证明原地不动时丢弃（里程表毛刺）；
-            # 真实位移（哪怕能耗量不出）保留，无 GPS 证据时宁可保留
-            disp = self._gps_max_disp(gps_pts)
-            if disp is not None and disp < TRIP_GPS_DISP_MIN_KM:
+            # 防护③：只丢"零能耗且 GPS 证明车根本没动"（里程表停驶毛刺）。
+            # 位移=起点前最后定位 vs 起点后轨迹任一点（前后对比，不是只看
+            # 窗口内）：真实挪车可能整个落在 GPS 盲区，起点后轨迹只有新位置，
+            # 但起点前定位（旧位置/充电位）与新位置不同，前后对比仍判真。
+            # 任一侧无 GPS → 无反证，保留（宁可多记不可误删）。
+            disp = self._pre_post_disp(vin, start_time, gps_pts)
+            if bms_kwh == 0 and disp is not None and disp < TRIP_GPS_DISP_MIN_KM:
                 _LOGGER.warning(
-                    "trip discarded vin=%s: %s km, bms=%s, gps_disp=%s km",
+                    "trip discarded vin=%s: %s km, bms=%s, pre/post disp=%s km",
                     vin[-6:], f"{dist:.0f}" if dist is not None else "?",
                     bms_kwh, f"{disp:.2f}" if disp is not None else "?")
                 db.set_trip_state(vin, False, trip_id=trip_id,
@@ -489,28 +495,32 @@ class Poller:
             )
             _LOGGER.info("trip started vin=%s at odo=%s", vin[-6:], odo)
 
-    @staticmethod
-    def _gps_max_disp(gps_pts_json: str | None) -> float | None:
-        """轨迹 GPS 点两两间最大距离（km）；点不足 2 个返回 None（无法判定）。"""
-        if not gps_pts_json:
+    def _pre_post_disp(self, vin: str, start_time: str | None,
+                       gps_pts_json: str | None) -> float | None:
+        """起点前最后一次 GPS 定位 vs 起点后轨迹任一点的最大位移（km）。
+
+        任一侧无 GPS 返回 None（无法判定）。防护③：位移 < 阈值且零能耗 →
+        车停着没动、里程表毛刺，丢弃；前后位移 ≥ 阈值 → 真实挪车（哪怕
+        整个在 GPS 盲区，前置定位=旧位置与新位置不同）；任一侧无 GPS → 保留。
+        """
+        if not gps_pts_json or not start_time:
             return None
         try:
-            pts = json.loads(gps_pts_json)
+            post = json.loads(gps_pts_json)
         except (ValueError, TypeError):
             return None
-        if not isinstance(pts, list):
-            return None
-        coords = [tuple(p[1:3]) for p in pts
+        coords = [tuple(p[1:3]) for p in post
                   if isinstance(p, (list, tuple)) and len(p) >= 3]
-        if len(coords) < 2:
+        if not coords:
             return None
-        best = 0.0
-        for i in range(len(coords)):
-            for j in range(i + 1, len(coords)):
-                d = _haversine_km(coords[i], coords[j])
-                if d > best:
-                    best = d
-        return best
+        pre = None
+        for row in self._db.snapshots_between(vin, None, start_time):
+            # 升序；取最后一个有坐标的 = 起点前位置（如充电位）
+            if row.get("lat") is not None and row.get("lon") is not None:
+                pre = (row["lat"], row["lon"])
+        if pre is None:
+            return None
+        return max(_haversine_km(pre, c) for c in coords)
 
     def _merge_trip_gps(
         self, vin: str, start_time: str | None, end_time: str,
